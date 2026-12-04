@@ -9,12 +9,19 @@ from typing import Any
 from PIL import Image
 import torch
 
+from src.cli_tasks import (
+    discover_tasks,
+    enforce_official_test_guard,
+    get_task,
+    list_tasks,
+)
 from src.data.classification import CubClassificationDataset, make_classification_loaders
 from src.data.image_io import load_rgb
 from src.data.preparation import load_classification_manifest
 from src.data.source import load_cub_split
 from src.data.transforms import classification_transform
 from src.evaluation.metrics import confusion_matrix, summarize_classification
+from src.models.contracts import register_task_arguments
 from src.models.scratch import ScratchConfig, create_scratch_model
 from src.training.scratch_trainer import (
     TrainingConfig,
@@ -67,6 +74,24 @@ def _build_loaders_from_config(config: dict[str, Any]) -> tuple[dict[str, Any], 
         pin_memory=torch.cuda.is_available(),
     )
     return loaders, source
+
+
+def _available_task_names() -> list[str]:
+    return sorted({"classification", *list_tasks()})
+
+
+def _dispatch_registered_task(args: argparse.Namespace, action: str) -> int:
+    try:
+        handler = get_task(args.task)
+    except (KeyError, ValueError):
+        available = ", ".join(_available_task_names())
+        print(
+            f"Unknown task '{args.task}'. Available tasks: {available}",
+            file=sys.stderr,
+        )
+        return 1
+    result = getattr(handler, action)(args)
+    return 0 if result is None else int(result)
 
 
 def _cmd_train(args: argparse.Namespace) -> int:
@@ -399,7 +424,7 @@ def main(argv=None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
 
     train = commands.add_parser("train", help="Train scratch YAML or pretrained JSON classification")
-    train.add_argument("--task", default="classification", choices=["classification"])
+    train.add_argument("--task", default="classification")
     train.add_argument("--config", type=Path, required=True, help="Scratch YAML or pretrained JSON config")
     train.add_argument("--prepared-dir", type=Path)
     train.add_argument("--run-dir", type=Path)
@@ -424,6 +449,7 @@ def main(argv=None) -> int:
     predict = commands.add_parser("predict", help="Classify one image from a scratch checkpoint or portable bundle")
     cam = commands.add_parser("gradcam", help="Explain scratch validation samples or a bundle component")
     evaluate_commands = []
+    evaluate_parsers = {}
     for name in ("evaluate", "test"):
         command = commands.add_parser(name, help="Evaluate a complete partition; official test requires explicit opt-in")
         command.add_argument("--config", default="configs/cls.yaml")
@@ -433,22 +459,44 @@ def main(argv=None) -> int:
         command.add_argument("--batch-size", type=int, default=8)
         command.add_argument("--num-workers", type=int, default=0)
         command.add_argument("--output-dir", type=Path)
+        command.add_argument("--beam-size", type=int, default=None,
+                             help="Beam size for caption-style task decoding")
         command.add_argument("--allow-official-test", action="store_true",
                              help="Only for an explicitly frozen final test protocol")
         evaluate_commands.append(command)
+        evaluate_parsers[name] = command
     for command in (predict, cam, *evaluate_commands):
-        command.add_argument("--task", default="classification", choices=["classification"])
+        command.add_argument(
+            "--task",
+            default="classification",
+            choices=["classification"] if command is cam else None,
+        )
         inputs = command.add_mutually_exclusive_group()
         inputs.add_argument("--checkpoint", type=Path, help="Scratch best_model.pt checkpoint")
         inputs.add_argument("--bundle", type=Path, help="Portable pretrained classifier bundle")
         command.add_argument("--device", help="Bundle default: cpu; scratch evaluation default: available device")
     predict.add_argument("--image", type=Path, required=True)
     predict.add_argument("--top-k", type=int, default=5)
+    predict.add_argument("--output", type=Path,
+                         help="Optional colorized PNG output path")
+    predict.add_argument("--beam-size", type=int, default=None,
+                         help="Beam size for caption-style task decoding")
     cam.add_argument("--config", default="configs/cls.yaml")
     cam.add_argument("--image", type=Path)
     cam.add_argument("--component", help="Component name in the bundle, e.g. tiny or base")
     cam.add_argument("--target-class", type=int)
     cam.add_argument("--output", type=Path, help="Bundle PNG overlay path; JSON metadata is saved beside it")
+
+    subparsers_map = {
+        "train": train,
+        "evaluate": evaluate_parsers["evaluate"],
+        "test": evaluate_parsers["test"],
+        "predict": predict,
+    }
+    for task_name in discover_tasks():
+        handler = get_task(task_name)
+        for command_parser in subparsers_map.values():
+            register_task_arguments(handler, command_parser)
 
     args = parser.parse_args(argv)
     if getattr(args, "bundle", None) is not None:
@@ -458,10 +506,23 @@ def main(argv=None) -> int:
         if missing:
             parser.error("bundle mode requires " + ", ".join(missing))
     try:
-        if args.command in ("evaluate", "test") and args.split == "test" and not args.allow_official_test:
-            raise ValueError("Evaluating official test requires --allow-official-test explicitly")
+        if args.command in ("evaluate", "test"):
+            enforce_official_test_guard(
+                args.split, getattr(args, "allow_official_test", False)
+            )
+
         if args.command == "train":
-            return _cmd_train(args)
+            if args.task == "classification":
+                return _cmd_train(args)
+            return _dispatch_registered_task(args, "train")
+
+        if (
+            args.command in ("predict", "evaluate", "test")
+            and args.task != "classification"
+        ):
+            action = "predict" if args.command == "predict" else "evaluate"
+            return _dispatch_registered_task(args, action)
+
         if args.command == "export-classifier" or getattr(args, "bundle", None) is not None:
             print(json.dumps(_cmd_bundle(args), allow_nan=False))
         elif args.command == "tune":
