@@ -204,6 +204,10 @@ def export_spatial_features(
     Arrow split is read through M1's ``load_rgb``. ``num_workers`` is accepted
     for parity with M1 loaders; Arrow rows are decoded in-process so the pinned
     source stays deterministic.
+
+    Integer ``image_id`` values are preserved. Prepared manifests use stable
+    string IDs, so the validated integer ``source_row`` is used as the cache ID
+    in that case.
     """
     _validate_export_request(split, size)
     _positive_int(batch_size, "batch_size")
@@ -223,9 +227,15 @@ def export_spatial_features(
     image_ids: list[int] = []
     for row in rows:
         image_id = row.get("image_id")
-        if isinstance(image_id, bool) or not isinstance(image_id, int):
-            raise ValueError("every manifest row must contain an integer image_id")
-        image_ids.append(image_id)
+        if isinstance(image_id, int) and not isinstance(image_id, bool):
+            image_ids.append(image_id)
+            continue
+        source_row = row.get("source_row")
+        if isinstance(source_row, bool) or not isinstance(source_row, int):
+            raise ValueError(
+                "every manifest row must contain an integer image_id or source_row"
+            )
+        image_ids.append(source_row)
 
     if backbone is None:
         backbone = ConvNeXtBackbone(

@@ -158,6 +158,39 @@ def test_export_spatial_features_accepts_rgba_loader(tmp_path):
     assert payload["image_ids"] == [3]
 
 
+def test_export_spatial_features_derives_integer_ids_for_string_manifest_ids(
+    tmp_path,
+):
+    rows = [
+        {
+            "image_id": "hf:Multimodal-Fatima/CUB_train@rev:train:7",
+            "source_row": 7,
+            "partition": "val",
+        },
+        {
+            "image_id": "hf:Multimodal-Fatima/CUB_train@rev:train:11",
+            "source_row": 11,
+            "partition": "val",
+        },
+    ]
+
+    def image_loader(row):
+        return Image.new("RGB", (80, 50), (row["source_row"], 0, 0))
+
+    path = export_spatial_features(
+        "val",
+        224,
+        output_path=tmp_path / "string_ids.pt",
+        batch_size=2,
+        backbone=ConvNeXtBackbone(load_weights=False, freeze=True),
+        manifest_rows=rows,
+        image_loader=image_loader,
+    )
+
+    payload = torch.load(path, map_location="cpu", weights_only=True)
+    assert payload["image_ids"] == [7, 11]
+
+
 def test_export_rejects_invalid_split(tmp_path):
     with pytest.raises(ValueError):
         export_spatial_features("dev", 224, output_path=tmp_path / "cache.pt")
