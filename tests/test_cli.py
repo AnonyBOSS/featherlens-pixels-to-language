@@ -4,6 +4,7 @@ import pytest
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from src import cli
 
 
@@ -256,3 +257,320 @@ def test_public_pretrained_imports_share_updated_config_and_fit():
     assert package.TrainConfig.from_dict(config.to_dict()) == config
     assert trainer.TrainingConfig is scratch_trainer.TrainingConfig
     assert trainer.train_classification is scratch_trainer.train_classification
+
+
+class _RecordingTask:
+    """Minimal TaskHandler used to observe CLI dispatch."""
+
+    def __init__(self, name):
+        self.name = name
+        self.calls = []
+
+    def train(self, args):
+        self.calls.append(("train", args))
+        return 0
+
+    def evaluate(self, args):
+        self.calls.append(("evaluate", args))
+        return 0
+
+    def predict(self, args):
+        self.calls.append(("predict", args))
+        return 0
+
+
+@pytest.fixture
+def task_registry(monkeypatch):
+    from src import cli_tasks
+
+    cli_tasks.clear_registry()
+    monkeypatch.setattr(cli, "discover_tasks", lambda: [])
+    try:
+        yield cli_tasks
+    finally:
+        cli_tasks.clear_registry()
+
+
+def test_register_task_normalizes_names_and_lists_sorted(task_registry):
+    caption = _RecordingTask("caption")
+    colorization = _RecordingTask("colorization")
+
+    task_registry.register_task("  CaPtIoN  ", caption)
+    task_registry.register_task("colorization", colorization)
+
+    assert task_registry.list_tasks() == ["caption", "colorization"]
+    assert task_registry.get_task(" CAPTION ") is caption
+
+
+def test_register_task_rejects_duplicates_unless_overwrite(task_registry):
+    first = _RecordingTask("caption")
+    second = _RecordingTask("caption")
+
+    task_registry.register_task("caption", first)
+    with pytest.raises(ValueError, match="already registered"):
+        task_registry.register_task("CAPTION", second)
+
+    task_registry.register_task("caption", second, overwrite=True)
+    assert task_registry.get_task("caption") is second
+
+
+@pytest.mark.parametrize("name", ["", "   "])
+def test_register_task_rejects_empty_names(task_registry, name):
+    with pytest.raises(ValueError):
+        task_registry.register_task(name, _RecordingTask("dummy"))
+
+
+def test_register_task_rejects_non_string_names_and_invalid_handlers(task_registry):
+    with pytest.raises(TypeError):
+        task_registry.register_task(123, _RecordingTask("dummy"))
+
+    with pytest.raises(TypeError, match="TaskHandler"):
+        task_registry.register_task("caption", object())
+
+
+def test_get_task_missing_lists_registered_tasks(task_registry):
+    task_registry.register_task("caption", _RecordingTask("caption"))
+
+    with pytest.raises(KeyError) as error:
+        task_registry.get_task("colorization")
+
+    message = str(error.value)
+    assert "colorization" in message
+    assert "caption" in message
+
+
+def test_unregister_and_clear_registry(task_registry):
+    task_registry.register_task("caption", _RecordingTask("caption"))
+    task_registry.register_task("colorization", _RecordingTask("colorization"))
+
+    task_registry.unregister_task(" CAPTION ")
+    assert task_registry.list_tasks() == ["colorization"]
+    with pytest.raises(KeyError):
+        task_registry.get_task("caption")
+
+    task_registry.clear_registry()
+    assert task_registry.list_tasks() == []
+
+
+def test_unregister_unknown_task_raises_keyerror(task_registry):
+    with pytest.raises(KeyError):
+        task_registry.unregister_task("missing")
+
+
+def test_enforce_official_test_guard():
+    from src.cli_tasks import enforce_official_test_guard
+
+    enforce_official_test_guard("val", False)
+    enforce_official_test_guard("test", True)
+    with pytest.raises(ValueError, match="--allow-official-test"):
+        enforce_official_test_guard("test", False)
+    with pytest.raises(ValueError, match="--allow-official-test"):
+        enforce_official_test_guard(" TEST ", False)
+
+
+def test_discover_tasks_ignores_absent_optional_modules(task_registry, monkeypatch):
+    imported = []
+
+    def missing(module_name):
+        imported.append(module_name)
+        raise ModuleNotFoundError(
+            f"No module named '{module_name}'", name=module_name
+        )
+
+    monkeypatch.setattr(
+        task_registry, "importlib", SimpleNamespace(import_module=missing)
+    )
+    assert task_registry.discover_tasks() == []
+    assert imported == ["src.cli_tasks.colorization", "src.cli_tasks.caption"]
+
+
+def test_discover_tasks_imports_present_optional_module(task_registry, monkeypatch):
+    handler = _RecordingTask("colorization")
+
+    def fake_import(module_name):
+        if module_name == "src.cli_tasks.colorization":
+            task_registry.register_task("colorization", handler)
+            return SimpleNamespace(__name__=module_name)
+        raise ModuleNotFoundError(
+            f"No module named '{module_name}'", name=module_name
+        )
+
+    monkeypatch.setattr(
+        task_registry, "importlib", SimpleNamespace(import_module=fake_import)
+    )
+    assert task_registry.discover_tasks() == ["colorization"]
+    assert task_registry.get_task("colorization") is handler
+
+
+def test_discover_tasks_propagates_errors_from_existing_module(
+    task_registry, monkeypatch
+):
+    def broken(module_name):
+        raise ModuleNotFoundError(
+            "No module named 'missing_dependency'", name="missing_dependency"
+        )
+
+    monkeypatch.setattr(
+        task_registry, "importlib", SimpleNamespace(import_module=broken)
+    )
+    with pytest.raises(ModuleNotFoundError, match="missing_dependency"):
+        task_registry.discover_tasks()
+
+
+def test_discover_tasks_handles_bare_missing_module_message(
+    task_registry, monkeypatch
+):
+    def missing(module_name):
+        raise ModuleNotFoundError(f"No module named '{module_name}'")
+
+    monkeypatch.setattr(
+        task_registry, "importlib", SimpleNamespace(import_module=missing)
+    )
+    assert task_registry.discover_tasks() == []
+
+
+def test_cli_dispatches_train_to_registered_task(task_registry):
+    handler = _RecordingTask("colorization")
+    task_registry.register_task("colorization", handler)
+
+    assert cli.main([
+        "train", "--task", "colorization",
+        "--config", "configs/colorization.yaml",
+        "--prepared-dir", "preparation",
+        "--run-dir", "outputs/color_run",
+    ]) == 0
+
+    action, args = handler.calls[0]
+    assert action == "train"
+    assert args.task == "colorization"
+    assert args.config == Path("configs/colorization.yaml")
+    assert args.prepared_dir == Path("preparation")
+    assert args.run_dir == Path("outputs/color_run")
+
+
+def test_cli_dispatches_evaluate_with_beam_size(task_registry):
+    handler = _RecordingTask("caption")
+    task_registry.register_task("caption", handler)
+
+    assert cli.main([
+        "evaluate", "--task", "caption",
+        "--checkpoint", "best.pt",
+        "--prepared-dir", "preparation",
+        "--partition", "val",
+        "--beam-size", "3",
+    ]) == 0
+
+    action, args = handler.calls[0]
+    assert action == "evaluate"
+    assert args.checkpoint == Path("best.pt")
+    assert args.prepared_dir == Path("preparation")
+    assert args.split == "val"
+    assert args.beam_size == 3
+
+
+def test_cli_dispatches_predict_output_path(task_registry):
+    handler = _RecordingTask("colorization")
+    task_registry.register_task("colorization", handler)
+
+    assert cli.main([
+        "predict", "--task", "colorization",
+        "--checkpoint", "best.pt",
+        "--image", "bird.jpg",
+        "--output", "out.png",
+    ]) == 0
+
+    action, args = handler.calls[0]
+    assert action == "predict"
+    assert args.checkpoint == Path("best.pt")
+    assert args.image == Path("bird.jpg")
+    assert args.output == Path("out.png")
+
+
+def test_cli_dispatches_predict_with_beam_size(task_registry):
+    handler = _RecordingTask("caption")
+    task_registry.register_task("caption", handler)
+
+    assert cli.main([
+        "predict", "--task", "caption",
+        "--checkpoint", "best.pt",
+        "--image", "bird.jpg",
+        "--beam-size", "3",
+    ]) == 0
+
+    action, args = handler.calls[0]
+    assert action == "predict"
+    assert args.beam_size == 3
+
+
+@pytest.mark.parametrize("command", ["evaluate", "test"])
+def test_m2_official_test_guard_blocks_before_handler(
+    task_registry, capsys, command
+):
+    handler = _RecordingTask("caption")
+    task_registry.register_task("caption", handler)
+    base = [
+        command, "--task", "caption",
+        "--checkpoint", "best.pt",
+        "--prepared-dir", "preparation",
+        "--partition", "test",
+    ]
+
+    assert cli.main(base) == 1
+    assert handler.calls == []
+    assert "--allow-official-test" in capsys.readouterr().err
+
+    assert cli.main([*base, "--allow-official-test"]) == 0
+    assert len(handler.calls) == 1
+
+
+def test_cli_unknown_task_returns_one_with_available_names(task_registry, capsys):
+    task_registry.register_task("caption", _RecordingTask("caption"))
+
+    assert cli.main([
+        "evaluate", "--task", "nonexistent", "--prepared-dir", "preparation",
+    ]) == 1
+
+    error = capsys.readouterr().err
+    assert "nonexistent" in error
+    assert "classification" in error
+    assert "caption" in error
+
+
+def test_cli_invokes_discovered_handler_argument_hook(task_registry, monkeypatch):
+    class _RegisteringTask(_RecordingTask):
+        def register_arguments(self, parser):
+            parser.add_argument("--colorization-scale", type=int, default=2)
+
+    handler = _RegisteringTask("colorization")
+    task_registry.register_task("colorization", handler)
+    monkeypatch.setattr(cli, "discover_tasks", lambda: ["colorization"])
+
+    assert cli.main([
+        "predict", "--task", "colorization",
+        "--checkpoint", "best.pt",
+        "--image", "bird.jpg",
+        "--colorization-scale", "4",
+    ]) == 0
+
+    assert handler.calls[0][1].colorization_scale == 4
+
+
+def test_cli_registered_handler_none_and_nonzero_return_codes(task_registry):
+    class _CustomReturnTask(_RecordingTask):
+        def evaluate(self, args):
+            self.calls.append(("evaluate", args))
+            return None
+
+        def predict(self, args):
+            self.calls.append(("predict", args))
+            return 7
+
+    handler = _CustomReturnTask("caption")
+    task_registry.register_task("caption", handler)
+
+    assert cli.main([
+        "evaluate", "--task", "caption", "--partition", "val",
+    ]) == 0
+    assert cli.main([
+        "predict", "--task", "caption", "--image", "bird.jpg",
+    ]) == 7
