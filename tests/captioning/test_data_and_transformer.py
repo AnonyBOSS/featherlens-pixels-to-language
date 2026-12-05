@@ -27,6 +27,7 @@ from src.data.captioning import (
 from src.data.source import ImageRecord, SourceSpec, parse_captions
 from src.models.caption_transformer import CaptionTransformerConfig, CaptionTransformerDecoder
 from src.models.contracts import BaseCaptionDecoder, DummyCaptionDecoder, make_dummy_spatial_cache
+from src.training.caption_trainer import beam_search
 
 
 class FakeSource:
@@ -516,3 +517,183 @@ def test_eval_mode_is_deterministic():
     decoder = small_decoder(dropout=0.25)
     feats, tokens = spatial_feats(), caption_tokens()
     assert torch.equal(decoder(feats, tokens), decoder(feats, tokens))
+
+
+# --- shared greedy and beam search ----------------------------------------------
+
+
+class MarkovDecoder(torch.nn.Module):
+    """Fake decoder whose next-token probabilities depend only on the last token."""
+
+    def __init__(self, transitions, vocab_size=8):
+        super().__init__()
+        table = torch.full((vocab_size, vocab_size), 1e-6)
+        for previous, options in transitions.items():
+            for token, probability in options.items():
+                table[previous, token] = probability
+        self.register_buffer("log_table", table.log())
+
+    def forward(self, feats, tokens, pad_mask=None):
+        return self.log_table[tokens]
+
+
+def one_image(batch=1):
+    return torch.zeros(batch, 49, 768)
+
+
+def greedy_reference(decoder, feats, max_len):
+    """Plain argmax loop with the same rules: no <pad>/<bos>, no empty caption, <eos> at max_len."""
+    tokens = torch.tensor([[BOS_ID]])
+    for step in range(max_len - 1):
+        log_probs = decoder(feats, tokens)[:, -1]
+        log_probs[:, [PAD_ID, BOS_ID]] = float("-inf")
+        if step == 0:
+            log_probs[:, EOS_ID] = float("-inf")
+        next_token = EOS_ID if step == max_len - 2 else int(log_probs.argmax())
+        tokens = torch.cat([tokens, torch.tensor([[next_token]])], dim=1)
+        if next_token == EOS_ID:
+            break
+    return tokens
+
+
+def test_beam_size_one_without_ngram_block_is_plain_argmax():
+    # no_repeat_ngram=0 turns the block off, so k=1 must match a plain argmax loop.
+    decoder = small_decoder()
+    feats = spatial_feats(batch=1)
+    expected = greedy_reference(decoder, feats, max_len=12)
+    assert torch.equal(beam_search(decoder, feats, beam_size=1, max_len=12, no_repeat_ngram=0), expected)
+
+
+def test_beam_search_finds_a_more_likely_caption_than_greedy():
+    # Greedy takes 4 (0.55) then <eos> (0.40): 0.22. Beam keeps 5 (0.45) then <eos> (0.90): 0.405.
+    decoder = MarkovDecoder({
+        BOS_ID: {4: 0.55, 5: 0.45},
+        4: {EOS_ID: 0.40, 5: 0.30, 4: 0.30},
+        5: {EOS_ID: 0.90, 4: 0.05, 5: 0.05},
+    })
+    assert beam_search(decoder, one_image(), beam_size=1).tolist() == [[BOS_ID, 4, EOS_ID]]
+    assert beam_search(decoder, one_image(), beam_size=2).tolist() == [[BOS_ID, 5, EOS_ID]]
+
+
+def test_length_penalty_trades_probability_for_length():
+    # Short: <bos> 5 <eos>, log p = -0.52 over 2 tokens. Long: <bos> 4 6 7 <eos>, log p = -0.95 over 4.
+    decoder = MarkovDecoder({
+        BOS_ID: {5: 0.60, 4: 0.3999},
+        5: {EOS_ID: 0.99},
+        4: {6: 0.99},
+        6: {7: 0.99},
+        7: {EOS_ID: 0.99},
+    })
+    assert beam_search(decoder, one_image(), beam_size=2, length_penalty=0.0).tolist() == [[BOS_ID, 5, EOS_ID]]
+    assert beam_search(decoder, one_image(), beam_size=2, length_penalty=2.0).tolist() == [[BOS_ID, 4, 6, 7, EOS_ID]]
+
+
+def test_no_repeat_ngram_blocks_loops():
+    # The model wants to loop 4 5 4 5 ... forever.
+    decoder = MarkovDecoder({BOS_ID: {4: 0.9}, 4: {5: 0.9}, 5: {4: 0.9}})
+    looping = beam_search(decoder, one_image(), beam_size=1, max_len=10, no_repeat_ngram=0)[0].tolist()
+    assert looping == [BOS_ID, 4, 5, 4, 5, 4, 5, 4, 5, EOS_ID]
+
+    for beam_size in (1, 3):  # the default k=1 also applies the 3-gram block
+        guarded = beam_search(decoder, one_image(), beam_size=beam_size, max_len=10)[0].tolist()
+        trigrams = [tuple(guarded[i:i + 3]) for i in range(len(guarded) - 2)]
+        assert guarded != looping
+        assert len(trigrams) == len(set(trigrams))
+
+
+def test_captions_are_never_empty_and_always_close_at_max_len():
+    wants_empty = MarkovDecoder({BOS_ID: {EOS_ID: 0.99, 4: 0.01}, 4: {EOS_ID: 0.99}})
+    assert beam_search(wants_empty, one_image(), beam_size=3).tolist() == [[BOS_ID, 4, EOS_ID]]
+
+    never_stops = MarkovDecoder({BOS_ID: {4: 0.99}, 4: {4: 0.99}})
+    output = beam_search(never_stops, one_image(), beam_size=2, max_len=7, no_repeat_ngram=0)
+    assert output.tolist() == [[BOS_ID, 4, 4, 4, 4, 4, EOS_ID]]
+
+
+def test_batched_output_format_matches_decoding_each_image_alone():
+    decoder = small_decoder()
+    feats = spatial_feats(batch=3, dtype=torch.float32)
+    batched = beam_search(decoder, feats, beam_size=3, max_len=10)
+
+    assert batched.dtype == torch.int64 and batched.shape[0] == 3 and batched.shape[1] <= 10
+    for row in range(3):
+        alone = beam_search(decoder, feats[row:row + 1], beam_size=3, max_len=10)[0]
+        tokens = batched[row].tolist()
+        assert tokens[: len(alone)] == alone.tolist()
+        assert tokens[0] == BOS_ID and tokens.count(EOS_ID) == 1
+        assert all(token == PAD_ID for token in tokens[tokens.index(EOS_ID) + 1:])
+
+
+def test_transformer_generate_uses_the_shared_beam_search():
+    decoder = small_decoder()
+    feats = spatial_feats(batch=2)
+    expected = beam_search(decoder, feats, beam_size=3, max_len=decoder.config.max_len)
+    assert torch.equal(decoder.generate(feats, beam_size=3), expected)
+    assert torch.equal(decoder.generate(feats, beam_size=1, max_len=8), beam_search(decoder, feats, max_len=8))
+
+
+def test_beam_search_drives_the_frozen_dummy_decoder():
+    decoder = DummyCaptionDecoder(vocab_size=12).eval()
+    output = beam_search(decoder, spatial_feats(batch=2, dtype=torch.float32), beam_size=2, max_len=6)
+    assert output.shape[0] == 2 and output[:, 0].eq(BOS_ID).all()
+
+
+class MaskRequiringDecoder(MarkovDecoder):
+    """A decoder whose forward has no pad_mask default and records what it receives."""
+
+    def __init__(self):
+        super().__init__({BOS_ID: {4: 0.9}, 4: {EOS_ID: 0.9}})
+        self.masks = []
+
+    def forward(self, feats, tokens, pad_mask):
+        self.masks.append(pad_mask)
+        return super().forward(feats, tokens, pad_mask)
+
+
+def test_beam_search_passes_an_explicit_pad_mask():
+    decoder = MaskRequiringDecoder()
+    assert beam_search(decoder, one_image(batch=2), beam_size=2).tolist() == [[BOS_ID, 4, EOS_ID]] * 2
+    # Step s sees all 2 images x 2 beams with s + 1 tokens each.
+    assert [tuple(mask.shape) for mask in decoder.masks] == [(4, step + 1) for step in range(len(decoder.masks))]
+    assert all(mask.dtype == torch.bool and not mask.any() for mask in decoder.masks)
+
+
+def test_beam_search_decodes_in_eval_mode_and_restores_the_mode():
+    decoder = small_decoder(dropout=0.25)
+    feats = spatial_feats(batch=2)
+    expected = beam_search(decoder, feats, beam_size=3)
+    assert decoder.training is False
+
+    decoder.train()
+    assert torch.equal(beam_search(decoder, feats, beam_size=3), expected)  # dropout was off
+    assert decoder.training is True
+    assert all(module.training for module in decoder.modules())
+
+
+def test_beam_search_restores_the_mode_when_decoding_fails():
+    class Broken(torch.nn.Module):
+        def forward(self, feats, tokens, pad_mask=None):
+            assert not self.training
+            raise RuntimeError("decoder failed")
+
+    decoder = Broken().train()
+    with pytest.raises(RuntimeError, match="decoder failed"):
+        beam_search(decoder, one_image())
+    assert decoder.training is True
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"beam_size": 0}, "beam_size"),
+        ({"beam_size": True}, "beam_size"),
+        ({"max_len": 2}, "max_len"),
+        ({"length_penalty": -1.0}, "length_penalty"),
+        ({"no_repeat_ngram": -1}, "no_repeat_ngram"),
+    ],
+)
+def test_beam_search_rejects_invalid_options(options, message):
+    with pytest.raises(ValueError, match=message):
+        beam_search(small_decoder(), spatial_feats(batch=1), **options)
+    with pytest.raises(ValueError, match="feats"):
+        beam_search(small_decoder(), torch.zeros(49, 768))
