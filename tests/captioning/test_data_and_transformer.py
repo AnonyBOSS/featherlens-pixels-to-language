@@ -4,6 +4,7 @@ import json
 
 import pytest
 import torch
+from torch.utils.data import DataLoader
 
 from src.data.captioning import (
     BOS_ID,
@@ -11,16 +12,20 @@ from src.data.captioning import (
     PAD_ID,
     SPECIAL_TOKENS,
     UNK_ID,
+    CaptionFeatureDataset,
     CaptionVocabulary,
     SplitCaptions,
     build_caption_vocabulary,
     clean_caption,
+    collate_captions,
     load_caption_vocabulary,
+    load_spatial_cache,
     load_split_captions,
     tokenize_caption,
+    validate_spatial_cache,
 )
 from src.data.source import ImageRecord, SourceSpec, parse_captions
-from src.models.contracts import DummyCaptionDecoder
+from src.models.contracts import DummyCaptionDecoder, make_dummy_spatial_cache
 
 
 class FakeSource:
@@ -71,8 +76,8 @@ def train_captions(*captions_per_image):
     [
         ("This Bird has a RED crown.", "this bird has a red crown"),
         ("a black-and-white bird", "a black and white bird"),
-        ("short–billed, long—tailed", "short billed long tailed"),
-        ("the bird’s wings are grey", "the bird's wings are grey"),
+        ("short\u2013billed, long\u2014tailed", "short billed long tailed"),
+        ("the bird\u2019s wings are grey", "the bird's wings are grey"),
         ("  has 2 wingbars;  and a (tiny) bill!! ", "has wingbars and a tiny bill"),
         ("--- 123 ...", ""),
     ],
@@ -216,3 +221,155 @@ def test_load_split_captions_rejects_identity_and_caption_problems():
         load_split_captions("unused", "val", source=source, manifest_rows=rows)
     with pytest.raises(ValueError, match="partition"):
         load_split_captions("unused", "excluded", source=source, manifest_rows=rows)
+
+
+# --- spatial caches -------------------------------------------------------------
+
+
+VOCAB = CaptionVocabulary(tokens=SPECIAL_TOKENS + ("a", "red", "bird", "small"), min_freq=1)
+
+
+def cache_captions(cache, partition="val"):
+    """Two captions per cached image, with different lengths."""
+    return SplitCaptions(
+        partition,
+        {image_id: ("a red bird", "a small red bird " + "bird " * image_id) for image_id in cache["image_ids"]},
+    )
+
+
+def test_validate_spatial_cache_accepts_the_frozen_dummy_layout():
+    cache = make_dummy_spatial_cache(num_images=3, size=224, split="val")
+    assert validate_spatial_cache(cache, split="val", size=224) is cache
+    wide = make_dummy_spatial_cache(num_images=2, size=448, split="train")
+    assert validate_spatial_cache(wide, split="train")["features"].shape == (2, 196, 768)
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        (lambda c: c.update(split="train"), "split"),
+        (lambda c: c.update(size=448), "size"),
+        (lambda c: c.update(features=c["features"].float()), "float16"),
+        (lambda c: c.update(features=c["features"][:, :10]), "float16"),
+        (lambda c: c.update(image_ids=c["image_ids"][:-1]), "one integer"),
+        (lambda c: c.update(image_ids=[1, 1, 2]), "unique"),
+        (lambda c: c.update(image_ids=["1", "2", "3"]), "one integer"),
+        (lambda c: c.pop("feature_dim"), "keys"),
+    ],
+)
+def test_validate_spatial_cache_rejects_mismatches(change, message):
+    cache = make_dummy_spatial_cache(num_images=3, size=224, split="val")
+    change(cache)
+    with pytest.raises(ValueError, match=message):
+        validate_spatial_cache(cache, split="val", size=224)
+
+
+def test_load_spatial_cache_round_trips_a_saved_export(tmp_path):
+    cache = make_dummy_spatial_cache(num_images=3, size=224, split="test")
+    path = tmp_path / "spatial_test_224.pt"
+    torch.save(cache, path)
+    loaded = load_spatial_cache(path, split="test", size=224)
+    assert loaded["image_ids"] == [1, 2, 3]
+    assert torch.equal(loaded["features"], cache["features"])
+    with pytest.raises(ValueError, match="split"):
+        load_spatial_cache(path, split="val")
+
+
+def test_load_spatial_cache_verifies_the_published_checksum(tmp_path):
+    cache = make_dummy_spatial_cache(num_images=2, size=224, split="val")
+    path = tmp_path / "spatial_val_224.pt"
+    torch.save(cache, path)
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+
+    assert load_spatial_cache(path, split="val", expected_sha256=digest)["image_ids"] == [1, 2]
+    assert load_spatial_cache(path, split="val", expected_sha256=digest.upper())["image_ids"] == [1, 2]
+    with pytest.raises(ValueError, match="SHA-256 mismatch for spatial_val_224.pt"):
+        load_spatial_cache(path, split="val", expected_sha256="0" * 64)
+
+
+# --- dataset and collate ----------------------------------------------------------
+
+
+def test_pairs_dataset_yields_one_item_per_caption():
+    cache = make_dummy_spatial_cache(num_images=3, size=224, split="val")
+    dataset = CaptionFeatureDataset(cache, cache_captions(cache), VOCAB, mode="pairs")
+
+    assert len(dataset) == 6
+    item = dataset[1]
+    assert item["image_id"] == 1
+    assert torch.equal(item["features"], cache["features"][0])
+    assert item["tokens"].dtype == torch.int64
+    assert item["tokens"].tolist() == VOCAB.encode("a small red bird bird")
+    assert dataset[2]["image_id"] == 2
+
+
+def test_images_dataset_yields_one_item_per_image_with_all_references():
+    cache = make_dummy_spatial_cache(num_images=3, size=224, split="val")
+    captions = cache_captions(cache)
+    dataset = CaptionFeatureDataset(cache, captions, VOCAB, mode="images")
+
+    assert len(dataset) == 3
+    assert dataset[2]["image_id"] == 3
+    assert dataset[2]["references"] == captions.captions[3]
+    assert "tokens" not in dataset[2]
+
+
+def test_dataset_respects_max_len():
+    cache = make_dummy_spatial_cache(num_images=3, size=224, split="val")
+    dataset = CaptionFeatureDataset(cache, cache_captions(cache), VOCAB, max_len=5)
+    assert max(len(dataset[i]["tokens"]) for i in range(len(dataset))) == 5
+
+
+def test_dataset_rejects_mismatched_caches_and_captions():
+    cache = make_dummy_spatial_cache(num_images=3, size=224, split="val")
+    with pytest.raises(ValueError, match="split"):
+        CaptionFeatureDataset(cache, cache_captions(cache, partition="train"), VOCAB)
+    with pytest.raises(ValueError, match="1 cached images without captions"):
+        CaptionFeatureDataset(cache, SplitCaptions("val", {1: ("a bird",), 2: ("a bird",)}), VOCAB)
+    extra = SplitCaptions("val", {i: ("a bird",) for i in (1, 2, 3, 4)})
+    with pytest.raises(ValueError, match="1 captioned images not cached"):
+        CaptionFeatureDataset(cache, extra, VOCAB)
+    with pytest.raises(ValueError, match="mode"):
+        CaptionFeatureDataset(cache, cache_captions(cache), VOCAB, mode="random")
+
+
+def test_collate_pads_tokens_and_marks_padding():
+    cache = make_dummy_spatial_cache(num_images=3, size=224, split="val")
+    dataset = CaptionFeatureDataset(cache, cache_captions(cache), VOCAB)
+    batch = collate_captions([dataset[0], dataset[5]])
+
+    assert batch["features"].dtype == torch.float32
+    assert batch["features"].shape == (2, 49, 768)
+    assert batch["image_ids"].tolist() == [1, 3]
+    short, long = dataset[0]["tokens"], dataset[5]["tokens"]
+    assert batch["tokens"].shape == (2, len(long))
+    assert batch["tokens"][0, : len(short)].tolist() == short.tolist()
+    assert batch["tokens"][0, len(short) :].eq(PAD_ID).all()
+    assert batch["pad_mask"].dtype == torch.bool
+    assert batch["pad_mask"].tolist() == batch["tokens"].eq(PAD_ID).tolist()
+    assert not batch["pad_mask"][1].any()
+
+
+def test_collate_images_mode_and_bad_batches():
+    cache = make_dummy_spatial_cache(num_images=3, size=224, split="val")
+    images = CaptionFeatureDataset(cache, cache_captions(cache), VOCAB, mode="images")
+    pairs = CaptionFeatureDataset(cache, cache_captions(cache), VOCAB, mode="pairs")
+
+    batch = collate_captions([images[0], images[1]])
+    assert set(batch) == {"features", "image_ids", "references"}
+    assert batch["references"][1] == images[1]["references"]
+    with pytest.raises(ValueError, match="empty"):
+        collate_captions([])
+    with pytest.raises(ValueError, match="same fields"):
+        collate_captions([images[0], pairs[0]])
+
+
+def test_loader_batches_feed_the_frozen_decoder_interface():
+    cache = make_dummy_spatial_cache(num_images=3, size=224, split="val")
+    dataset = CaptionFeatureDataset(cache, cache_captions(cache), VOCAB)
+    loader = DataLoader(dataset, batch_size=4, shuffle=False, collate_fn=collate_captions)
+    decoder = DummyCaptionDecoder(vocab_size=len(VOCAB))
+
+    batch = next(iter(loader))
+    logits = decoder(batch["features"], batch["tokens"], batch["pad_mask"])
+    assert logits.shape == (*batch["tokens"].shape, len(VOCAB))

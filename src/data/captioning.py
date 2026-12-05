@@ -1,4 +1,4 @@
-"""Caption cleaning, train-only vocabulary, and split caption loading for Task 3.
+"""Caption cleaning, train-only vocabulary, split captions, and cached-feature datasets for Task 3.
 
 Captions are keyed by the manifest ``source_row`` so they join directly with the
 integer ``image_ids`` stored in the FP16 spatial-feature caches.
@@ -9,26 +9,35 @@ from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
+import io
 import json
 from pathlib import Path
 import re
 import unicodedata
 from typing import Any
 
+import torch
+from torch.utils.data import Dataset
+
 __all__ = [
     "BOS_ID",
+    "DATASET_MODES",
     "EOS_ID",
     "MAX_CAPTION_LEN",
     "PAD_ID",
     "SPECIAL_TOKENS",
     "UNK_ID",
+    "CaptionFeatureDataset",
     "CaptionVocabulary",
     "SplitCaptions",
     "build_caption_vocabulary",
     "clean_caption",
+    "collate_captions",
     "load_caption_vocabulary",
+    "load_spatial_cache",
     "load_split_captions",
     "tokenize_caption",
+    "validate_spatial_cache",
 ]
 
 PAD_TOKEN = "<pad>"
@@ -39,10 +48,13 @@ SPECIAL_TOKENS = (PAD_TOKEN, BOS_TOKEN, EOS_TOKEN, UNK_TOKEN)
 PAD_ID, BOS_ID, EOS_ID, UNK_ID = range(len(SPECIAL_TOKENS))
 MAX_CAPTION_LEN = 36
 VOCAB_SCHEMA_VERSION = 1
+DATASET_MODES = ("pairs", "images")
 
 _PARTITIONS = ("train", "val", "test")
-_HYPHENS = re.compile(r"[-‐‑‒–—―−]")
-_APOSTROPHES = re.compile(r"[‘’ʼ`]")
+_CACHE_KEYS = {"features", "image_ids", "split", "size", "feature_dim"}
+_OUTPUT_STRIDE = 32
+_HYPHENS = re.compile(r"[-\u2010\u2011\u2012\u2013\u2014\u2015\u2212]")
+_APOSTROPHES = re.compile(r"[\u2018\u2019\u02bc`]")
 _WORD = re.compile(r"[^\W\d_]+(?:'[^\W\d_]+)*")
 
 
@@ -235,3 +247,150 @@ def load_split_captions(
             raise ValueError(f"image {image.image_id} has no usable captions")
         by_row[source_row] = cleaned
     return SplitCaptions(partition=partition, captions=by_row)
+
+
+def validate_spatial_cache(
+    cache: Mapping[str, Any], *, split: str, size: int | None = None
+) -> Mapping[str, Any]:
+    """Check a ``SpatialFeatureCache`` from ``export_spatial_features`` and return it.
+
+    The cache must hold FP16 ``[N, (size/32)**2, feature_dim]`` features with
+    one unique integer image ID per row, for the requested split and size.
+    """
+    if not isinstance(cache, Mapping) or set(cache) != _CACHE_KEYS:
+        raise ValueError(f"spatial cache must have exactly the keys {sorted(_CACHE_KEYS)}")
+    if cache["split"] != split:
+        raise ValueError(f"spatial cache is for split {cache['split']!r}, expected {split!r}")
+    cache_size = cache["size"]
+    if isinstance(cache_size, bool) or not isinstance(cache_size, int) or cache_size <= 0 or cache_size % _OUTPUT_STRIDE:
+        raise ValueError(f"spatial cache size must be a positive multiple of {_OUTPUT_STRIDE}")
+    if size is not None and cache_size != size:
+        raise ValueError(f"spatial cache size is {cache_size}, expected {size}")
+    features = cache["features"]
+    dim = cache["feature_dim"]
+    tokens = (cache_size // _OUTPUT_STRIDE) ** 2
+    if (
+        not isinstance(features, torch.Tensor)
+        or features.dtype != torch.float16
+        or features.ndim != 3
+        or tuple(features.shape[1:]) != (tokens, dim)
+    ):
+        raise ValueError(f"spatial cache features must be float16 [N, {tokens}, {dim}]")
+    image_ids = cache["image_ids"]
+    if (
+        not isinstance(image_ids, list)
+        or len(image_ids) != features.shape[0]
+        or any(isinstance(i, bool) or not isinstance(i, int) for i in image_ids)
+    ):
+        raise ValueError("spatial cache image_ids must be one integer per feature row")
+    if len(set(image_ids)) != len(image_ids):
+        raise ValueError("spatial cache image_ids must be unique")
+    return cache
+
+
+def load_spatial_cache(
+    path: str | Path,
+    *,
+    split: str,
+    size: int | None = None,
+    expected_sha256: str | None = None,
+) -> Mapping[str, Any]:
+    """Load ``outputs/cache/spatial_{split}_{size}.pt`` without unpickling code.
+
+    With ``expected_sha256`` the file bytes are hashed first and the same bytes
+    are then deserialized, so a corrupted or swapped cache fails before use.
+    """
+    data = Path(path).read_bytes()
+    if expected_sha256 is not None and hashlib.sha256(data).hexdigest() != expected_sha256.lower():
+        raise ValueError(f"Spatial cache SHA-256 mismatch for {Path(path).name}")
+    cache = torch.load(io.BytesIO(data), map_location="cpu", weights_only=True)
+    return validate_spatial_cache(cache, split=split, size=size)
+
+
+class CaptionFeatureDataset(Dataset):
+    """Cached spatial tokens joined with their captions.
+
+    ``mode="pairs"`` yields one item per (image, caption) pair with encoded
+    tokens, for training and validation loss. ``mode="images"`` yields one item
+    per image with every cleaned reference caption, for decoding and scoring.
+    """
+
+    def __init__(
+        self,
+        cache: Mapping[str, Any],
+        captions: SplitCaptions,
+        vocabulary: CaptionVocabulary,
+        *,
+        mode: str = "pairs",
+        max_len: int = MAX_CAPTION_LEN,
+    ) -> None:
+        if not isinstance(captions, SplitCaptions):
+            raise TypeError("captions must be SplitCaptions")
+        if not isinstance(vocabulary, CaptionVocabulary):
+            raise TypeError("vocabulary must be a CaptionVocabulary")
+        if mode not in DATASET_MODES:
+            raise ValueError(f"mode must be one of {DATASET_MODES}")
+        validate_spatial_cache(cache, split=captions.partition)
+
+        image_ids = list(cache["image_ids"])
+        missing = sorted(set(image_ids) - set(captions.captions))
+        extra = sorted(set(captions.captions) - set(image_ids))
+        if missing or extra:
+            raise ValueError(
+                f"cache and captions disagree for {captions.partition}: "
+                f"{len(missing)} cached images without captions, {len(extra)} captioned images not cached"
+            )
+
+        self.features = cache["features"]
+        self.image_ids = image_ids
+        self.mode = mode
+        self.references = [captions.captions[image_id] for image_id in image_ids]
+        self.pairs: list[tuple[int, list[int]]] = []
+        if mode == "pairs":
+            for row, references in enumerate(self.references):
+                for caption in references:
+                    self.pairs.append((row, vocabulary.encode(caption, max_len)))
+
+    def __len__(self) -> int:
+        return len(self.pairs) if self.mode == "pairs" else len(self.image_ids)
+
+    def __getitem__(self, index: int) -> dict[str, Any]:
+        if self.mode == "pairs":
+            row, ids = self.pairs[index]
+            return {
+                "features": self.features[row],
+                "tokens": torch.tensor(ids, dtype=torch.int64),
+                "image_id": self.image_ids[row],
+            }
+        return {
+            "features": self.features[index],
+            "image_id": self.image_ids[index],
+            "references": self.references[index],
+        }
+
+
+def collate_captions(batch: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Stack a batch into float32 features, padded tokens, and a padding mask.
+
+    ``pad_mask`` is ``True`` on ``<pad>`` positions, matching the frozen
+    ``BaseCaptionDecoder`` contract. Image-mode batches carry ``references``
+    instead of tokens.
+    """
+    if not batch:
+        raise ValueError("cannot collate an empty caption batch")
+    keys = set(batch[0])
+    if any(set(item) != keys for item in batch):
+        raise ValueError("caption batch items must share the same fields")
+    result: dict[str, Any] = {
+        "features": torch.stack([item["features"] for item in batch]).float(),
+        "image_ids": torch.tensor([item["image_id"] for item in batch], dtype=torch.int64),
+    }
+    if "tokens" in keys:
+        tokens = torch.nn.utils.rnn.pad_sequence(
+            [item["tokens"] for item in batch], batch_first=True, padding_value=PAD_ID
+        )
+        result["tokens"] = tokens
+        result["pad_mask"] = tokens.eq(PAD_ID)
+    if "references" in keys:
+        result["references"] = [tuple(item["references"]) for item in batch]
+    return result
