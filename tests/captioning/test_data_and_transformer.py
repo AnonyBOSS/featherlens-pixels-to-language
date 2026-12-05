@@ -25,7 +25,8 @@ from src.data.captioning import (
     validate_spatial_cache,
 )
 from src.data.source import ImageRecord, SourceSpec, parse_captions
-from src.models.contracts import DummyCaptionDecoder, make_dummy_spatial_cache
+from src.models.caption_transformer import CaptionTransformerConfig, CaptionTransformerDecoder
+from src.models.contracts import BaseCaptionDecoder, DummyCaptionDecoder, make_dummy_spatial_cache
 
 
 class FakeSource:
@@ -373,3 +374,136 @@ def test_loader_batches_feed_the_frozen_decoder_interface():
     batch = next(iter(loader))
     logits = decoder(batch["features"], batch["tokens"], batch["pad_mask"])
     assert logits.shape == (*batch["tokens"].shape, len(VOCAB))
+
+
+# --- Transformer decoder ----------------------------------------------------------
+
+
+def small_decoder(**overrides):
+    torch.manual_seed(0)
+    options = dict(vocab_size=40, d_model=32, nhead=4, num_layers=2, dim_feedforward=64, dropout=0.0)
+    options.update(overrides)
+    return CaptionTransformerDecoder(CaptionTransformerConfig(**options)).eval()
+
+
+def caption_tokens(batch=2, length=8, vocab_size=40, seed=1):
+    generator = torch.Generator().manual_seed(seed)
+    tokens = torch.randint(4, vocab_size, (batch, length), generator=generator)
+    tokens[:, 0] = BOS_ID
+    return tokens
+
+
+def spatial_feats(batch=2, tokens=49, dtype=torch.float16, seed=2):
+    generator = torch.Generator().manual_seed(seed)
+    return torch.randn(batch, tokens, 768, generator=generator).to(dtype)
+
+
+def test_default_config_matches_the_milestone_plan():
+    config = CaptionTransformerConfig(vocab_size=2000)
+    assert (config.feature_dim, config.d_model, config.nhead, config.num_layers) == (768, 256, 8, 3)
+    assert (config.dim_feedforward, config.dropout, config.max_len) == (1024, 0.25, 36)
+    assert config.tie_embeddings is True
+    assert CaptionTransformerConfig(**config.to_dict()) == config
+
+
+@pytest.mark.parametrize(
+    ("overrides", "error"),
+    [
+        ({"d_model": 30, "nhead": 4}, ValueError),
+        ({"dropout": 1.0}, ValueError),
+        ({"num_layers": 0}, ValueError),
+        ({"max_len": 1}, ValueError),
+        ({"vocab_size": True}, ValueError),
+        ({"tie_embeddings": "yes"}, TypeError),
+    ],
+)
+def test_config_rejects_invalid_hyperparameters(overrides, error):
+    options = dict(vocab_size=40)
+    options.update(overrides)
+    with pytest.raises(error):
+        CaptionTransformerConfig(**options)
+
+
+def test_decoder_satisfies_the_frozen_interface_and_returns_float_logits():
+    decoder = small_decoder()
+    assert isinstance(decoder, BaseCaptionDecoder)
+    tokens = caption_tokens()
+    logits = decoder(spatial_feats(), tokens, tokens.eq(PAD_ID))
+    assert logits.shape == (2, 8, 40)
+    assert logits.dtype == torch.float32
+    assert torch.isfinite(logits).all()
+
+
+def test_decoder_is_causal():
+    decoder = small_decoder()
+    feats, tokens = spatial_feats(), caption_tokens()
+    changed = tokens.clone()
+    changed[:, 5:] = 7
+    assert torch.allclose(decoder(feats, tokens)[:, :5], decoder(feats, changed)[:, :5], atol=1e-5)
+    assert not torch.allclose(decoder(feats, tokens)[:, 5:], decoder(feats, changed)[:, 5:])
+
+
+def test_padding_does_not_change_real_positions():
+    decoder = small_decoder()
+    feats, tokens = spatial_feats(), caption_tokens()
+    padded = tokens.clone()
+    padded[0, 5:] = PAD_ID
+    logits = decoder(feats, padded, padded.eq(PAD_ID))
+    alone = decoder(feats[:1], tokens[:1, :5])
+    assert torch.allclose(logits[0, :5], alone[0], atol=1e-5)
+
+
+def test_layer_norm_runs_before_projection():
+    decoder = small_decoder()
+    feats, tokens = spatial_feats(dtype=torch.float32), caption_tokens()
+    # LayerNorm(768) removes per-token scale, so raw un-normalized caches are safe.
+    assert torch.allclose(decoder(feats, tokens), decoder(feats * 7.5, tokens), atol=1e-4)
+
+
+def test_grid_positions_matter_and_both_cache_sizes_work():
+    decoder = small_decoder()
+    feats, tokens = spatial_feats(dtype=torch.float32), caption_tokens()
+    shuffled = feats[:, torch.randperm(49, generator=torch.Generator().manual_seed(3))]
+    assert not torch.allclose(decoder(feats, tokens), decoder(shuffled, tokens), atol=1e-4)
+    assert decoder(spatial_feats(tokens=196), tokens).shape == (2, 8, 40)
+
+
+@pytest.mark.parametrize(
+    ("feats", "tokens", "pad_mask", "message"),
+    [
+        (spatial_feats(tokens=48), caption_tokens(), None, "square grid"),
+        (spatial_feats(tokens=225), caption_tokens(), None, "square grid"),
+        (torch.randn(2, 49, 512), caption_tokens(), None, "768"),
+        (spatial_feats(), caption_tokens(length=37), None, "max_len"),
+        (spatial_feats(), caption_tokens().int(), None, "int64"),
+        (spatial_feats(batch=3), caption_tokens(), None, "batch"),
+        (spatial_feats(), caption_tokens(), torch.zeros(2, 8), "pad_mask"),
+    ],
+)
+def test_decoder_rejects_bad_inputs(feats, tokens, pad_mask, message):
+    with pytest.raises(ValueError, match=message):
+        small_decoder()(feats, tokens, pad_mask)
+
+
+def test_tied_embeddings_share_weights_and_padding_row_starts_at_zero():
+    tied = small_decoder()
+    assert tied.output_projection.weight is tied.token_embedding.weight
+    assert tied.token_embedding.weight[PAD_ID].abs().sum() == 0
+    untied = small_decoder(tie_embeddings=False)
+    assert untied.output_projection.weight is not untied.token_embedding.weight
+    assert sum(p.numel() for p in untied.parameters()) == sum(p.numel() for p in tied.parameters()) + 40 * 32
+
+
+def test_every_parameter_receives_gradients():
+    decoder = small_decoder(dropout=0.25).train()
+    tokens = caption_tokens()
+    logits = decoder(spatial_feats(), tokens, tokens.eq(PAD_ID))
+    torch.nn.functional.cross_entropy(logits[:, :-1].reshape(-1, 40), tokens[:, 1:].reshape(-1)).backward()
+    missing = [name for name, p in decoder.named_parameters() if p.grad is None]
+    assert missing == []
+
+
+def test_eval_mode_is_deterministic():
+    decoder = small_decoder(dropout=0.25)
+    feats, tokens = spatial_feats(), caption_tokens()
+    assert torch.equal(decoder(feats, tokens), decoder(feats, tokens))
