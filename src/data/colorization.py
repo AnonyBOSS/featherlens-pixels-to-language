@@ -1,9 +1,20 @@
 """Pure-PyTorch D65 sRGB <-> CIE Lab conversion and sample prep for colorization."""
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
+import random
+from typing import Any
+
 import numpy as np
 from PIL import Image
 import torch
+from torch.utils.data import DataLoader, Dataset
+
+# From src/data/image_io.py (M1): opens a dataset image safely as EXIF-corrected RGB PIL.Image
+from .image_io import load_rgb
+
+# From src/data/source.py (M1): holds the pinned HuggingFace CUB split and dataset metadata
+from .source import CubSource, _SOURCES
 
 # From src/models/contracts.py (Ahmed): resizes/centers an image onto a white square
 # and returns (canvas_pil, boolean_content_mask, content_box) matching M1 geometry.
@@ -135,7 +146,7 @@ def prepare_colorization_sample(
     rgb_np = np.asarray(canvas, dtype=np.float32) / 255.0
     rgb = torch.from_numpy(rgb_np).permute(2, 0, 1).contiguous()
 
-    # Called from this file (above): splits [3, H, W] sRGB into [L*, a*, b*]
+    # Convert [3, H, W] sRGB into CIE Lab [L*, a*, b*]
     lab = rgb_to_lab(rgb)
     l_norm = (lab[0:1] / 100.0).clamp(0.0, 1.0)
     ab_target = lab[1:3] / 128.0
@@ -150,4 +161,99 @@ def prepare_colorization_sample(
         "ab_target": ab_target,
         "content_mask": content_mask,
     }
+
+
+class CubColorizationDataset(Dataset):
+    """PyTorch Dataset that turns a prepared CUB split into Lab colorization samples."""
+
+    def __init__(
+        self,
+        source: CubSource,
+        manifest: Sequence[Mapping[str, Any]],
+        *,
+        partition: str,
+        image_size: int = 224,
+        training: bool = False,
+        flip_prob: float = 0.5,
+    ) -> None:
+        if partition not in ("train", "val", "test"):
+            raise ValueError("partition must be train, val, or test")
+        official = "test" if partition == "test" else "train"
+        if source.spec != _SOURCES[official]:
+            raise ValueError("Partition requires the matching pinned official source")
+        if isinstance(image_size, bool) or not isinstance(image_size, int) or image_size <= 0:
+            raise ValueError("image_size must be a positive integer")
+        if not 0.0 <= flip_prob <= 1.0:
+            raise ValueError("flip_prob must be in [0, 1]")
+
+        # Keep only rows belonging to this split (train/val/test) that passed M1 integrity checks
+        selected = [
+            dict(row)
+            for row in manifest
+            if row.get("partition") == partition and row.get("eligible") is True
+        ]
+        if not selected:
+            raise ValueError(f"No prepared rows in partition {partition}")
+
+        self.source = source
+        self.partition = partition
+        self.image_size = image_size
+        self.training = training
+        self.flip_prob = flip_prob
+        self.rows = tuple(sorted(selected, key=lambda row: row["source_row"]))
+
+    def __len__(self) -> int:
+        return len(self.rows)
+
+    def __getitem__(self, index: int) -> dict[str, Any]:
+        row = self.rows[index]
+        raw = self.source.dataset[row["source_row"]]
+
+        # Horizontal flip ONLY during training (never during val/test)
+        do_flip = self.training and random.random() < self.flip_prob
+
+        # Called from src/data/image_io.py: loads image cleanly in RGB mode
+        with load_rgb(raw["image"]) as rgb:
+            tensors = prepare_colorization_sample(
+                rgb, image_size=self.image_size, horizontal_flip=do_flip
+            )
+        return {**tensors, "image_id": row["image_id"]}
+
+
+def _seed_worker(worker_id: int) -> None:
+    """Keep Python and NumPy RNG reproducible across DataLoader worker processes."""
+    seed = torch.initial_seed() % 2**32
+    random.seed(seed)
+    np.random.seed(seed)
+
+
+def make_colorization_loaders(
+    datasets: Mapping[str, Dataset],
+    *,
+    batch_size: int = 32,
+    num_workers: int = 0,
+    seed: int = 42,
+    pin_memory: bool = False,
+) -> dict[str, DataLoader]:
+    """Wrap train/val/test colorization datasets into deterministic PyTorch DataLoaders."""
+    offsets = {"train": 0, "val": 1, "test": 2}
+    if not datasets:
+        raise ValueError("Supply one or more named train/val/test datasets")
+    loaders: dict[str, DataLoader] = {}
+    for partition, dataset in datasets.items():
+        if partition not in offsets:
+            raise ValueError("Partitions must be train, val, or test")
+        generator = torch.Generator().manual_seed(seed + offsets[partition])
+        loaders[partition] = DataLoader(
+            dataset,
+            batch_size=batch_size,
+            shuffle=(partition == "train"),  # Shuffle train only; keep val/test deterministic
+            drop_last=False,
+            num_workers=num_workers,
+            pin_memory=pin_memory,
+            generator=generator,
+            worker_init_fn=_seed_worker,
+        )
+    return loaders
+
 
