@@ -120,9 +120,13 @@ class CaptionTransformerDecoder(nn.Module):
             )
         feats = feats.to(self.feature_projection.weight.dtype)
         memory = self.feature_projection(self.feature_norm(feats))
+        # Grid cell (r, c) gets row_embedding[r] + col_embedding[c]. Cells are
+        # listed row by row, matching ``spatial.flatten(2)`` on the [B, C, H, W]
+        # stage output, so token r * side + c is cell (r, c).
         index = torch.arange(side, device=feats.device)
-        # Row-major order matches ``spatial.flatten(2)`` on the [B, C, H, W] stage output.
-        grid = (self.row_embedding(index)[:, None, :] + self.col_embedding(index)[None, :, :]).reshape(side * side, -1)
+        rows = self.row_embedding(index)  # [side, d_model]
+        cols = self.col_embedding(index)  # [side, d_model]
+        grid = (rows[:, None, :] + cols[None, :, :]).reshape(side * side, -1)
         return memory + grid
 
     def decode(

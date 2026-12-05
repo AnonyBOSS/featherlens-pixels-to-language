@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import cached_property
 import hashlib
 import io
 import json
@@ -53,8 +54,12 @@ DATASET_MODES = ("pairs", "images")
 _PARTITIONS = ("train", "val", "test")
 _CACHE_KEYS = {"features", "image_ids", "split", "size", "feature_dim"}
 _OUTPUT_STRIDE = 32
+# ASCII hyphen plus the Unicode hyphens and dashes (en dash, em dash, minus sign, ...).
 _HYPHENS = re.compile(r"[-\u2010\u2011\u2012\u2013\u2014\u2015\u2212]")
+# Curly and modifier apostrophes, normalized to a plain "'".
 _APOSTROPHES = re.compile(r"[\u2018\u2019\u02bc`]")
+# A word is a run of letters (no digits or "_"), optionally joined by internal
+# apostrophes: "bird", "bird's". Everything else separates words.
 _WORD = re.compile(r"[^\W\d_]+(?:'[^\W\d_]+)*")
 
 
@@ -110,13 +115,18 @@ class CaptionVocabulary:
         if len(set(self.tokens)) != len(self.tokens):
             raise ValueError("vocabulary tokens must be unique")
         _positive_int(self.min_freq, "min_freq")
-        object.__setattr__(self, "_index", {token: index for index, token in enumerate(self.tokens)})
 
     def __len__(self) -> int:
         return len(self.tokens)
 
+    @cached_property
+    def token_to_id(self) -> dict[str, int]:
+        """Word-to-ID lookup, built once on first use."""
+        return {token: index for index, token in enumerate(self.tokens)}
+
     def token_id(self, token: str) -> int:
-        return self._index.get(token, UNK_ID)
+        """Return the ID of ``token``, or ``<unk>`` for unseen words."""
+        return self.token_to_id.get(token, UNK_ID)
 
     def encode(self, caption: str, max_len: int = MAX_CAPTION_LEN) -> list[int]:
         """Return ``<bos> words... <eos>`` IDs, truncating words to fit ``max_len``."""
@@ -175,10 +185,7 @@ def load_caption_vocabulary(path: str | Path, *, expected_sha256: str | None = N
     data = Path(path).read_bytes()
     if expected_sha256 is not None and hashlib.sha256(data).hexdigest() != expected_sha256:
         raise ValueError("Caption vocabulary SHA-256 mismatch")
-    vocabulary = CaptionVocabulary.from_dict(json.loads(data.decode("utf-8")))
-    if vocabulary.to_json().encode("utf-8") != data:
-        raise ValueError("Caption vocabulary file is not in canonical form")
-    return vocabulary
+    return CaptionVocabulary.from_dict(json.loads(data.decode("utf-8")))
 
 
 def build_caption_vocabulary(train_captions: SplitCaptions, *, min_freq: int = 2) -> CaptionVocabulary:

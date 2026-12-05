@@ -468,6 +468,15 @@ def test_grid_positions_matter_and_both_cache_sizes_work():
     assert decoder(spatial_feats(tokens=196), tokens).shape == (2, 8, 40)
 
 
+def test_grid_token_r_times_side_plus_c_gets_row_r_and_col_c():
+    decoder = small_decoder()
+    feats = torch.randn(1, 49, 768)
+    projected = decoder.feature_projection(decoder.feature_norm(feats))
+    position = decoder.encode_memory(feats) - projected
+    expected = decoder.row_embedding.weight[2] + decoder.col_embedding.weight[5]
+    assert torch.allclose(position[0, 2 * 7 + 5], expected, atol=1e-6)
+
+
 @pytest.mark.parametrize(
     ("feats", "tokens", "pad_mask", "message"),
     [
