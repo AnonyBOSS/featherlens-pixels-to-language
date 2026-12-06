@@ -1,6 +1,7 @@
 """Offline tests for Task 3 caption data and the Transformer decoder."""
 import hashlib
 import json
+import random
 
 import pytest
 import torch
@@ -11,6 +12,7 @@ from src.data.captioning import (
     EOS_ID,
     PAD_ID,
     SPECIAL_TOKENS,
+    TOKENIZER_VERSION,
     UNK_ID,
     CaptionFeatureDataset,
     CaptionVocabulary,
@@ -27,7 +29,17 @@ from src.data.captioning import (
 from src.data.source import ImageRecord, SourceSpec, parse_captions
 from src.models.caption_transformer import CaptionTransformerConfig, CaptionTransformerDecoder
 from src.models.contracts import BaseCaptionDecoder, DummyCaptionDecoder, make_dummy_spatial_cache
-from src.training.caption_trainer import beam_search
+from src.training import caption_trainer
+from src.training.caption_trainer import (
+    DECODERS,
+    CaptionTrainingConfig,
+    beam_search,
+    build_caption_decoder,
+    caption_loss,
+    load_caption_checkpoint,
+    read_caption_checkpoint,
+    save_caption_checkpoint,
+)
 
 
 class FakeSource:
@@ -752,3 +764,231 @@ def test_beam_search_rejects_invalid_options(options, message):
         beam_search(small_decoder(), spatial_feats(batch=1), **options)
     with pytest.raises(ValueError, match="feats"):
         beam_search(small_decoder(), torch.zeros(49, 768))
+
+
+# --- loss, decoder factory, training config ------------------------------------------
+
+
+@pytest.mark.parametrize("label_smoothing", [0.0, 0.1])
+def test_caption_loss_shifts_targets_and_ignores_padding(label_smoothing):
+    decoder = small_decoder()
+    feats = spatial_feats(batch=2)
+    short = torch.tensor([BOS_ID, 5, 6, EOS_ID])
+    long = torch.tensor([BOS_ID, 7, 8, 9, 10, EOS_ID])
+    tokens = torch.stack([torch.cat([short, torch.full((2,), PAD_ID)]), long])
+
+    loss, count = caption_loss(decoder, {"features": feats, "tokens": tokens}, label_smoothing=label_smoothing)
+
+    # Each caption scored alone, with no padding at all, gives the same total.
+    expected = sum(
+        torch.nn.functional.cross_entropy(
+            decoder(feats[row:row + 1], caption[None, :-1])[0], caption[1:],
+            label_smoothing=label_smoothing, reduction="sum",
+        )
+        for row, caption in enumerate((short, long))
+    )
+    assert count == 3 + 5  # words plus <eos>; <bos> and <pad> are never targets
+    torch.testing.assert_close(loss, expected, rtol=1e-5, atol=1e-4)
+
+
+def test_caption_loss_works_with_the_frozen_dummy_decoder_and_rejects_short_tokens():
+    decoder = DummyCaptionDecoder(vocab_size=len(VOCAB))
+    feats = spatial_feats(batch=2, dtype=torch.float32)  # collate_captions hands decoders float32
+    batch = {"features": feats, "tokens": torch.tensor([[BOS_ID, 4, EOS_ID], [BOS_ID, EOS_ID, PAD_ID]])}
+    loss, count = caption_loss(decoder, batch)
+    assert loss.ndim == 0 and torch.isfinite(loss) and count == 3
+    with pytest.raises(ValueError, match="T >= 2"):
+        caption_loss(decoder, {"features": feats[:1], "tokens": torch.tensor([[BOS_ID]])})
+
+
+def test_decoder_factory_builds_registered_decoders_and_explains_missing_ones(monkeypatch):
+    assert DECODERS == {
+        "transformer": ("src.models.caption_transformer", "CaptionTransformerDecoder", "CaptionTransformerConfig"),
+        "lstm": ("src.models.caption_rnn", "CaptionLSTMDecoder", "CaptionLSTMConfig"),
+    }
+    config = small_decoder().config
+    decoder = build_caption_decoder("transformer", config.to_dict())
+    assert isinstance(decoder, CaptionTransformerDecoder) and decoder.config == config
+
+    with pytest.raises(ValueError, match="decoder must be one of"):
+        build_caption_decoder("gru", {})
+    with pytest.raises(TypeError, match="mapping"):
+        build_caption_decoder("transformer", config)
+    monkeypatch.setitem(DECODERS, "missing", ("src.models.no_such_decoder", "Decoder", "Config"))
+    with pytest.raises(ValueError, match="does not exist yet"):
+        build_caption_decoder("missing", {})
+
+
+def test_training_config_defaults_round_trip():
+    config = CaptionTrainingConfig()
+    assert (config.epochs, config.batch_size, config.learning_rate, config.patience) == (30, 128, 3e-4, 5)
+    assert CaptionTrainingConfig(**config.to_dict()) == config
+    assert CaptionTrainingConfig(patience=None, grad_clip=None).patience is None
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"epochs": 0}, "epochs"),
+        ({"batch_size": True}, "batch_size"),
+        ({"learning_rate": "3e-4"}, "learning_rate"),
+        ({"learning_rate": 0.0}, "learning_rate"),
+        ({"weight_decay": -0.1}, "weight_decay"),
+        ({"warmup_epochs": float("nan")}, "warmup_epochs"),
+        ({"label_smoothing": 1.0}, "label_smoothing"),
+        ({"grad_clip": 0.0}, "grad_clip"),
+        ({"patience": 0}, "patience"),
+        ({"amp": 1}, "amp"),
+        ({"num_workers": -1}, "num_workers"),
+        ({"seed": 2**32}, "seed"),
+    ],
+)
+def test_training_config_rejects_invalid_values(overrides, message):
+    with pytest.raises(ValueError, match=message):
+        CaptionTrainingConfig(**overrides)
+
+
+# --- checkpoints ---------------------------------------------------------------------
+
+
+HISTORY = [{"epoch": 1, "train_loss": 3.0, "val_loss": 2.5}, {"epoch": 2, "train_loss": 2.0, "val_loss": 2.25}]
+
+
+def saved_checkpoint(tmp_path, **overrides):
+    options = dict(
+        decoder_name="transformer",
+        decoder=small_decoder(vocab_size=len(VOCAB)),
+        vocabulary=VOCAB,
+        training_config=CaptionTrainingConfig(epochs=2),
+        history=HISTORY,
+    )
+    options.update(overrides)
+    path = tmp_path / "run" / "best.pt"
+    return path, save_caption_checkpoint(path, **options), options["decoder"]
+
+
+def test_checkpoint_round_trip_rebuilds_the_same_decoder(tmp_path):
+    path, digest, decoder = saved_checkpoint(tmp_path)
+    assert digest == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert path.with_name("best.pt.sha256").read_text(encoding="ascii") == digest + "\n"
+    assert sorted(p.name for p in path.parent.iterdir()) == ["best.pt", "best.pt.sha256"]  # no temp files left
+
+    loaded, vocabulary, payload = load_caption_checkpoint(path, expected_sha256=digest)
+    assert type(loaded) is CaptionTransformerDecoder and not loaded.training
+    assert loaded.config == decoder.config and vocabulary == VOCAB
+    assert payload["epoch"] == 2 and payload["history"] == HISTORY and payload["training_state"] is None
+    assert payload["decoder"] == {"name": "transformer", "config": decoder.config.to_dict()}
+    assert payload["training_config"] == CaptionTrainingConfig(epochs=2).to_dict()
+    assert loaded.output_projection.weight is loaded.token_embedding.weight  # tying survives reload
+    feats, tokens = spatial_feats(batch=2), caption_tokens(vocab_size=len(VOCAB))
+    torch.testing.assert_close(loaded(feats, tokens), decoder(feats, tokens))
+
+
+def resume_parts(decoder):
+    optimizer = torch.optim.AdamW(decoder.parameters(), lr=1e-3)
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda step: 1.0 / (step + 1))
+    scaler = torch.amp.GradScaler("cpu", init_scale=128.0)
+    return optimizer, scheduler, scaler
+
+
+def test_checkpoint_resume_slot_restores_optimizer_scheduler_scaler_and_rng(tmp_path):
+    decoder = small_decoder(vocab_size=len(VOCAB))
+    optimizer, scheduler, scaler = resume_parts(decoder)
+    batch = {"features": spatial_feats(batch=2), "tokens": caption_tokens(vocab_size=len(VOCAB))}
+    for _ in range(3):
+        optimizer.zero_grad()
+        scaler.scale(caption_loss(decoder, batch)[0]).backward()
+        scaler.step(optimizer)
+        scaler.update()
+        scheduler.step()
+    loader_generator = torch.Generator().manual_seed(7)
+    state = {
+        "optimizer_state": optimizer.state_dict(),
+        "scheduler_state": scheduler.state_dict(),
+        "scaler_state": scaler.state_dict(),
+        "rng_state": {
+            "python": random.getstate(),
+            "torch_cpu": torch.get_rng_state(),
+            "torch_cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else [],
+            "loader": loader_generator.get_state(),
+        },
+        "epochs_without_improvement": 1,
+    }
+
+    path, _, _ = saved_checkpoint(tmp_path, decoder=decoder, training_state=state)
+    restored = read_caption_checkpoint(path)["training_state"]  # torch.load(weights_only=True)
+
+    resumed, _, _ = load_caption_checkpoint(path)
+    new_optimizer, new_scheduler, new_scaler = resume_parts(resumed)
+    new_optimizer.load_state_dict(restored["optimizer_state"])
+    new_scheduler.load_state_dict(restored["scheduler_state"])
+    new_scaler.load_state_dict(restored["scaler_state"])
+    assert new_scheduler.get_last_lr() == scheduler.get_last_lr() and new_scheduler.last_epoch == 3
+    assert new_scaler.state_dict() == scaler.state_dict()
+    assert new_optimizer.state_dict()["state"][0]["step"] == optimizer.state_dict()["state"][0]["step"]
+    torch.testing.assert_close(
+        new_optimizer.state_dict()["state"][0]["exp_avg"], optimizer.state_dict()["state"][0]["exp_avg"]
+    )
+
+    rng = restored["rng_state"]
+    assert rng["python"] == state["rng_state"]["python"]
+    assert torch.equal(rng["torch_cpu"], state["rng_state"]["torch_cpu"])
+    expected_draw = torch.randint(0, 1000, (5,), generator=loader_generator)
+    replay = torch.Generator()
+    replay.set_state(rng["loader"])
+    assert torch.equal(torch.randint(0, 1000, (5,), generator=replay), expected_draw)
+    assert restored["epochs_without_improvement"] == 1
+
+
+def test_checkpoint_from_another_tokenizer_version_is_rejected(tmp_path, monkeypatch):
+    path, _, _ = saved_checkpoint(tmp_path)
+    assert read_caption_checkpoint(path)["tokenizer_version"] == TOKENIZER_VERSION
+
+    # Simulate a later change to tokenize_caption: the old checkpoint must not load.
+    monkeypatch.setattr(caption_trainer, "TOKENIZER_VERSION", TOKENIZER_VERSION + 1)
+    with pytest.raises(ValueError, match="tokenizer_version"):
+        load_caption_checkpoint(path)
+
+
+def test_checkpoint_reading_fails_closed_on_tampering(tmp_path):
+    path, digest, _ = saved_checkpoint(tmp_path)
+    with pytest.raises(ValueError, match="expected value"):
+        read_caption_checkpoint(path, expected_sha256="0" * 64)
+
+    path.write_bytes(path.read_bytes() + b"\0")
+    with pytest.raises(ValueError, match="sidecar"):
+        read_caption_checkpoint(path)
+    path.with_name("best.pt.sha256").unlink()
+    with pytest.raises(ValueError, match="sidecar missing"):
+        read_caption_checkpoint(path)
+    with pytest.raises(FileNotFoundError):
+        read_caption_checkpoint(tmp_path / "missing.pt")
+
+
+def test_checkpoint_rejects_weights_that_do_not_fit_the_saved_config(tmp_path):
+    path, _, _ = saved_checkpoint(tmp_path)
+    payload = read_caption_checkpoint(path)
+    payload["decoder"]["config"]["num_layers"] = 1
+    torch.save(payload, path)
+    path.with_name("best.pt.sha256").write_text(hashlib.sha256(path.read_bytes()).hexdigest(), encoding="ascii")
+    with pytest.raises(ValueError, match="do not fit"):
+        load_caption_checkpoint(path)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "error", "message"),
+    [
+        ({"decoder_name": "gru"}, ValueError, "decoder must be one of"),
+        ({"decoder": DummyCaptionDecoder(vocab_size=len(VOCAB))}, ValueError, "CaptionTransformerDecoder"),
+        ({"decoder": small_decoder(vocab_size=40)}, ValueError, "vocab_size"),
+        ({"vocabulary": VOCAB.to_dict()}, TypeError, "vocabulary"),
+        ({"training_config": {}}, TypeError, "training_config"),
+        ({"history": []}, ValueError, "history"),
+        ({"history": [HISTORY[1]]}, ValueError, "history"),
+        ({"training_state": [1]}, ValueError, "training state"),
+    ],
+)
+def test_checkpoint_save_rejects_inconsistent_inputs(tmp_path, overrides, error, message):
+    with pytest.raises(error, match=message):
+        saved_checkpoint(tmp_path, **overrides)
+    assert not (tmp_path / "run").exists()

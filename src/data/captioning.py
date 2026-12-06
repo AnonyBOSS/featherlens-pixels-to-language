@@ -27,6 +27,7 @@ __all__ = [
     "MAX_CAPTION_LEN",
     "PAD_ID",
     "SPECIAL_TOKENS",
+    "TOKENIZER_VERSION",
     "UNK_ID",
     "CaptionFeatureDataset",
     "CaptionVocabulary",
@@ -49,6 +50,9 @@ SPECIAL_TOKENS = (PAD_TOKEN, BOS_TOKEN, EOS_TOKEN, UNK_TOKEN)
 PAD_ID, BOS_ID, EOS_ID, UNK_ID = range(len(SPECIAL_TOKENS))
 MAX_CAPTION_LEN = 36
 VOCAB_SCHEMA_VERSION = 1
+# Bump whenever ``tokenize_caption`` output changes, so checkpoints trained on
+# the old word splitting are rejected instead of silently mis-encoding captions.
+TOKENIZER_VERSION = 1
 DATASET_MODES = ("pairs", "images")
 
 _PARTITIONS = ("train", "val", "test")
