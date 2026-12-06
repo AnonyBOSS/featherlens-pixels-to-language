@@ -6,20 +6,25 @@ checkpoints serve every caption decoder registered in ``DECODERS``.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 import hashlib
 import importlib
+import json
 import math
 import os
 from pathlib import Path
 import pickle
+import random
 import tempfile
+import time
 from typing import Any
+import warnings
 
 import torch
 from torch import nn
 from torch.nn import functional as F
+from torch.utils.data import DataLoader
 
 from src.data.captioning import (
     BOS_ID,
@@ -27,7 +32,9 @@ from src.data.captioning import (
     MAX_CAPTION_LEN,
     PAD_ID,
     TOKENIZER_VERSION,
+    CaptionFeatureDataset,
     CaptionVocabulary,
+    collate_captions,
 )
 
 __all__ = [
@@ -40,6 +47,7 @@ __all__ = [
     "load_caption_checkpoint",
     "read_caption_checkpoint",
     "save_caption_checkpoint",
+    "train_caption_decoder",
 ]
 
 
@@ -431,3 +439,265 @@ def load_caption_checkpoint(
     except RuntimeError as error:
         raise ValueError("Caption checkpoint weights do not fit the saved decoder config") from error
     return decoder.to(device).eval(), vocabulary, payload
+
+
+# --- training loop -----------------------------------------------------------------
+
+LAST_CHECKPOINT = "last.pt"
+BEST_CHECKPOINT = "best.pt"
+HISTORY_FILE = "history.json"
+
+
+def _write_json(path: Path, value: Any) -> None:
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    os.replace(temporary, path)
+
+
+def _warmup_cosine(total_steps: int, warmup_steps: int) -> Callable[[int], float]:
+    """Learning-rate factor: linear warmup up to 1, then cosine decay to 0 at ``total_steps``."""
+
+    def factor(step: int) -> float:
+        if step < warmup_steps:
+            return (step + 1) / warmup_steps
+        progress = (step - warmup_steps) / max(1, total_steps - warmup_steps)
+        return 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress)))
+
+    return factor
+
+
+def _check_dataset(dataset: Any, partition: str) -> None:
+    if not isinstance(dataset, CaptionFeatureDataset):
+        raise TypeError(f"{partition} data must be a CaptionFeatureDataset")
+    if dataset.mode != "pairs":
+        raise ValueError(f"{partition} data must use mode='pairs' (one item per caption)")
+    if dataset.partition != partition:
+        raise ValueError(f"{partition} data comes from the {dataset.partition!r} partition")
+
+
+def _capture_rng() -> dict[str, Any]:
+    return {
+        "python": random.getstate(),
+        "torch_cpu": torch.get_rng_state(),
+        "torch_cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else [],
+    }
+
+
+def _restore_rng(state: Mapping[str, Any]) -> None:
+    random.setstate(state["python"])
+    torch.set_rng_state(state["torch_cpu"])
+    cuda_states = state["torch_cuda"]
+    if cuda_states:
+        if torch.cuda.is_available() and len(cuda_states) == torch.cuda.device_count():
+            torch.cuda.set_rng_state_all(cuda_states)
+        else:
+            warnings.warn("GPU count changed since the checkpoint; CUDA dropout will not replay exactly")
+
+
+def _check_resume(
+    payload: Mapping[str, Any],
+    decoder_name: str,
+    decoder: nn.Module,
+    vocabulary: CaptionVocabulary,
+    config: CaptionTrainingConfig,
+) -> None:
+    if payload["training_state"] is None:
+        raise ValueError("checkpoint has no training state to resume from")
+    if payload["decoder"] != {"name": decoder_name, "config": decoder.config.to_dict()}:
+        raise ValueError("cannot resume: the decoder name or config differs from the checkpoint")
+    if payload["vocabulary_sha256"] != vocabulary.sha256:
+        raise ValueError("cannot resume: the vocabulary differs from the checkpoint")
+    if payload["training_config"] != config.to_dict():
+        raise ValueError("cannot resume: the training config differs from the checkpoint")
+
+
+def _train_epoch(
+    decoder: nn.Module,
+    loader: DataLoader,
+    optimizer: torch.optim.Optimizer,
+    scheduler: torch.optim.lr_scheduler.LRScheduler,
+    scaler: torch.amp.GradScaler,
+    device: torch.device,
+    config: CaptionTrainingConfig,
+    use_amp: bool,
+) -> float:
+    """One pass over the train loader; returns the label-smoothed loss per token."""
+    decoder.train()
+    loss_total, token_total = torch.zeros((), device=device), 0
+    for batch in loader:
+        batch = {key: batch[key].to(device, non_blocking=True) for key in ("features", "tokens")}
+        with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
+            loss_sum, tokens = caption_loss(decoder, batch, label_smoothing=config.label_smoothing)
+        optimizer.zero_grad(set_to_none=True)
+        scaler.scale(loss_sum / tokens).backward()
+        if config.grad_clip is not None:
+            scaler.unscale_(optimizer)
+            nn.utils.clip_grad_norm_(decoder.parameters(), config.grad_clip)
+        scaler.step(optimizer)
+        scaler.update()
+        scheduler.step()  # the schedule advances once per batch
+        loss_total += loss_sum.detach()
+        token_total += tokens
+    return float(loss_total) / token_total
+
+
+@torch.no_grad()
+def _validation_loss(decoder: nn.Module, loader: DataLoader, device: torch.device, use_amp: bool) -> float:
+    """Plain (unsmoothed) cross-entropy per token in eval mode."""
+    decoder.eval()
+    loss_total, token_total = torch.zeros((), device=device), 0
+    for batch in loader:
+        batch = {key: batch[key].to(device, non_blocking=True) for key in ("features", "tokens")}
+        with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
+            loss_sum, tokens = caption_loss(decoder, batch)
+        loss_total += loss_sum
+        token_total += tokens
+    return float(loss_total) / token_total
+
+
+def train_caption_decoder(
+    decoder: nn.Module,
+    *,
+    decoder_name: str,
+    train_data: CaptionFeatureDataset,
+    val_data: CaptionFeatureDataset,
+    vocabulary: CaptionVocabulary,
+    config: CaptionTrainingConfig,
+    run_dir: str | Path,
+    device: str | torch.device = "cpu",
+    resume: bool = False,
+    on_epoch: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Train a caption decoder with teacher forcing and keep the lowest-val-loss weights.
+
+    After every epoch, ``run_dir`` gets ``last.pt`` (weights plus optimizer,
+    scheduler, AMP scaler and RNG state, for ``resume=True``), ``best.pt`` when
+    the val loss improves, and ``history.json``; then ``on_epoch(row)`` is
+    called. The shuffle order depends only on ``seed`` and the epoch number, so
+    a resumed run continues exactly as if it had never stopped. Returns the
+    summary written to ``history.json``.
+    """
+    if not isinstance(config, CaptionTrainingConfig):
+        raise TypeError("config must be a CaptionTrainingConfig")
+    if not isinstance(vocabulary, CaptionVocabulary):
+        raise TypeError("vocabulary must be a CaptionVocabulary")
+    _check_dataset(train_data, "train")
+    _check_dataset(val_data, "val")
+    decoder_class, _ = _decoder_classes(decoder_name)
+    if type(decoder) is not decoder_class:
+        raise ValueError(f"decoder is not a {decoder_class.__name__}")
+    if decoder.config.vocab_size != len(vocabulary):
+        raise ValueError("decoder vocab_size differs from the vocabulary size")
+
+    device = torch.device(device)
+    run_dir = Path(run_dir)
+    last_path, best_path = run_dir / LAST_CHECKPOINT, run_dir / BEST_CHECKPOINT
+    if resume and not last_path.is_file():
+        raise FileNotFoundError(f"cannot resume: {last_path} does not exist")
+    if not resume and last_path.exists():
+        raise FileExistsError(f"{last_path} already exists; pass resume=True or use a new run_dir")
+
+    use_amp = config.amp and device.type == "cuda"
+    decoder.to(device)
+    train_generator, val_generator = torch.Generator(), torch.Generator()
+    loader_options = dict(
+        batch_size=config.batch_size,
+        collate_fn=collate_captions,
+        num_workers=config.num_workers,
+        pin_memory=device.type == "cuda",
+        persistent_workers=config.num_workers > 0,
+    )
+    train_loader = DataLoader(train_data, shuffle=True, generator=train_generator, **loader_options)
+    val_loader = DataLoader(val_data, shuffle=False, generator=val_generator, **loader_options)
+
+    steps_per_epoch = len(train_loader)
+    optimizer = torch.optim.AdamW(decoder.parameters(), lr=config.learning_rate, weight_decay=config.weight_decay)
+    scheduler = torch.optim.lr_scheduler.LambdaLR(
+        optimizer, _warmup_cosine(config.epochs * steps_per_epoch, round(config.warmup_epochs * steps_per_epoch))
+    )
+    scaler = torch.amp.GradScaler(device.type, enabled=use_amp)
+
+    history: list[dict[str, Any]] = []
+    best_epoch, best_val_loss, bad_epochs, stop_reason = 0, math.inf, 0, None
+    if resume:
+        payload = read_caption_checkpoint(last_path)
+        _check_resume(payload, decoder_name, decoder, vocabulary, config)
+        state = payload["training_state"]
+        decoder.load_state_dict(payload["model_state"])
+        optimizer.load_state_dict(state["optimizer_state"])
+        scheduler.load_state_dict(state["scheduler_state"])
+        if scaler.is_enabled() and state["scaler_state"]:
+            scaler.load_state_dict(state["scaler_state"])
+        _restore_rng(state["rng_state"])
+        history = payload["history"]
+        best_epoch, best_val_loss = state["best_epoch"], state["best_val_loss"]
+        bad_epochs, stop_reason = state["epochs_without_improvement"], state["stop_reason"]
+    else:
+        random.seed(config.seed)
+        torch.manual_seed(config.seed)
+
+    checkpoint_options = dict(decoder_name=decoder_name, decoder=decoder, vocabulary=vocabulary, training_config=config)
+    for epoch in range(len(history) + 1, config.epochs + 1):
+        if stop_reason is not None:
+            break
+        started = time.perf_counter()
+        train_generator.manual_seed(config.seed + epoch)
+        train_loss = _train_epoch(decoder, train_loader, optimizer, scheduler, scaler, device, config, use_amp)
+        val_loss = _validation_loss(decoder, val_loader, device, use_amp)
+        if not (math.isfinite(train_loss) and math.isfinite(val_loss)):
+            raise FloatingPointError(f"epoch {epoch} produced a non-finite loss (train {train_loss}, val {val_loss})")
+        history.append({
+            "epoch": epoch,
+            "train_loss": train_loss,
+            "val_loss": val_loss,
+            "learning_rate": scheduler.get_last_lr()[0],
+            "seconds": round(time.perf_counter() - started, 3),
+        })
+
+        if val_loss < best_val_loss:
+            best_epoch, best_val_loss, bad_epochs = epoch, val_loss, 0
+            save_caption_checkpoint(best_path, history=history, **checkpoint_options)
+        else:
+            bad_epochs += 1
+        if config.patience is not None and bad_epochs >= config.patience:
+            stop_reason = "early_stopping"
+        elif epoch == config.epochs:
+            stop_reason = "completed"
+
+        save_caption_checkpoint(last_path, history=history, training_state={
+            "optimizer_state": optimizer.state_dict(),
+            "scheduler_state": scheduler.state_dict(),
+            "scaler_state": scaler.state_dict(),
+            "rng_state": _capture_rng(),
+            "best_epoch": best_epoch,
+            "best_val_loss": best_val_loss,
+            "epochs_without_improvement": bad_epochs,
+            "stop_reason": stop_reason,
+        }, **checkpoint_options)
+        _write_json(run_dir / HISTORY_FILE, _summary(decoder_name, history, best_epoch, best_val_loss,
+                                                     stop_reason, best_path))
+        if on_epoch is not None:
+            on_epoch(dict(history[-1]))
+
+    decoder.eval()
+    return _summary(decoder_name, history, best_epoch, best_val_loss, stop_reason, best_path)
+
+
+def _summary(
+    decoder_name: str,
+    history: list[dict[str, Any]],
+    best_epoch: int,
+    best_val_loss: float,
+    stop_reason: str | None,
+    best_path: Path,
+) -> dict[str, Any]:
+    return {
+        "decoder": decoder_name,
+        "epochs_completed": len(history),
+        "stop_reason": stop_reason,
+        "best_epoch": best_epoch,
+        "best_val_loss": best_val_loss,
+        "best_checkpoint": best_path.name,
+        "best_sha256": _sidecar(best_path).read_text(encoding="ascii").strip(),
+        "history": [dict(row) for row in history],
+    }

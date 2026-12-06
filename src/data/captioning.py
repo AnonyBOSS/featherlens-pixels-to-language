@@ -399,6 +399,7 @@ class CaptionFeatureDataset(Dataset):
                 f"{len(missing)} cached images without captions, {len(extra)} captioned images not cached"
             )
 
+        self.partition = captions.partition
         self.features = cache["features"]
         self.image_ids = image_ids
         self.mode = mode

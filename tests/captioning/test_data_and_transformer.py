@@ -1,6 +1,7 @@
 """Offline tests for Task 3 caption data and the Transformer decoder."""
 import hashlib
 import json
+import math
 import random
 
 import pytest
@@ -39,6 +40,7 @@ from src.training.caption_trainer import (
     load_caption_checkpoint,
     read_caption_checkpoint,
     save_caption_checkpoint,
+    train_caption_decoder,
 )
 
 
@@ -341,7 +343,7 @@ def test_pairs_dataset_yields_one_item_per_caption():
     cache = make_dummy_spatial_cache(num_images=3, size=224, split="val")
     dataset = CaptionFeatureDataset(cache, cache_captions(cache), VOCAB, mode="pairs")
 
-    assert len(dataset) == 6
+    assert len(dataset) == 6 and dataset.partition == "val"
     item = dataset[1]
     assert item["image_id"] == 1
     assert torch.equal(item["features"], cache["features"][0])
@@ -992,3 +994,157 @@ def test_checkpoint_save_rejects_inconsistent_inputs(tmp_path, overrides, error,
     with pytest.raises(error, match=message):
         saved_checkpoint(tmp_path, **overrides)
     assert not (tmp_path / "run").exists()
+
+
+# --- training loop -------------------------------------------------------------------
+
+
+def tiny_data(train_images=6, val_images=3):
+    torch.manual_seed(5)  # the frozen dummy cache draws features from the global RNG
+    train_cache = make_dummy_spatial_cache(num_images=train_images, size=224, split="train")
+    val_cache = make_dummy_spatial_cache(num_images=val_images, size=224, split="val")
+    return (
+        CaptionFeatureDataset(train_cache, cache_captions(train_cache, "train"), VOCAB),
+        CaptionFeatureDataset(val_cache, cache_captions(val_cache, "val"), VOCAB),
+    )
+
+
+def train_tiny(run_dir, config=None, **overrides):
+    train_data, val_data = tiny_data()
+    options = dict(
+        decoder_name="transformer",
+        train_data=train_data,
+        val_data=val_data,
+        vocabulary=VOCAB,
+        config=config or CaptionTrainingConfig(
+            epochs=4, batch_size=4, learning_rate=3e-3, warmup_epochs=0.5, patience=None, num_workers=0
+        ),
+        run_dir=run_dir,
+    )
+    options.update(overrides)
+    decoder = options.pop("decoder", None)
+    if decoder is None:
+        decoder = small_decoder(vocab_size=len(VOCAB), dropout=0.1)
+    return train_caption_decoder(decoder, **options)
+
+
+class StopAfter(Exception):
+    pass
+
+
+def stop_after(epoch):
+    def callback(row):
+        if row["epoch"] == epoch:
+            raise StopAfter
+    return callback
+
+
+def losses(history):
+    return [(row["epoch"], row["train_loss"], row["val_loss"], row["learning_rate"]) for row in history]
+
+
+def test_training_lowers_the_loss_and_writes_the_run_files(tmp_path):
+    seen = []
+    summary = train_tiny(tmp_path, on_epoch=seen.append)
+
+    history = summary["history"]
+    assert [row["epoch"] for row in history] == [1, 2, 3, 4] and seen == history
+    assert history[-1]["train_loss"] < history[0]["train_loss"]
+    assert history[-1]["learning_rate"] == pytest.approx(0.0, abs=1e-12)  # cosine decays to zero
+    assert summary["stop_reason"] == "completed" and summary["epochs_completed"] == 4
+    best = min(history, key=lambda row: row["val_loss"])
+    assert (summary["best_epoch"], summary["best_val_loss"]) == (best["epoch"], best["val_loss"])
+    assert json.loads((tmp_path / "history.json").read_text(encoding="utf-8")) == summary
+
+    assert summary["best_sha256"] == hashlib.sha256((tmp_path / "best.pt").read_bytes()).hexdigest()
+    decoder, vocabulary, payload = load_caption_checkpoint(tmp_path / "best.pt", expected_sha256=summary["best_sha256"])
+    assert vocabulary == VOCAB and payload["epoch"] == best["epoch"] and payload["training_state"] is None
+    last = read_caption_checkpoint(tmp_path / "last.pt")
+    assert last["epoch"] == 4 and last["training_state"]["stop_reason"] == "completed"
+    assert last["training_state"]["scaler_state"] == {}  # AMP is CUDA-only
+
+
+def test_warmup_then_cosine_learning_rate():
+    factor = caption_trainer._warmup_cosine(total_steps=10, warmup_steps=2)
+    assert [factor(step) for step in (0, 1, 2)] == [0.5, 1.0, 1.0]
+    assert factor(6) == pytest.approx(0.5) and factor(10) == pytest.approx(0.0)
+    assert caption_trainer._warmup_cosine(total_steps=4, warmup_steps=0)(0) == 1.0
+
+
+def test_resumed_run_matches_an_uninterrupted_run(tmp_path):
+    full = train_tiny(tmp_path / "full")
+
+    with pytest.raises(StopAfter):
+        train_tiny(tmp_path / "split", on_epoch=stop_after(2))
+    assert read_caption_checkpoint(tmp_path / "split" / "last.pt")["epoch"] == 2
+    torch.manual_seed(123)  # disturb the global RNG; resume must restore it
+    resumed = train_tiny(tmp_path / "split", resume=True, decoder=small_decoder(vocab_size=len(VOCAB), dropout=0.1))
+
+    assert losses(resumed["history"]) == losses(full["history"])
+    assert resumed["best_epoch"] == full["best_epoch"]
+    full_state = read_caption_checkpoint(tmp_path / "full" / "last.pt")["model_state"]
+    resumed_state = read_caption_checkpoint(tmp_path / "split" / "last.pt")["model_state"]
+    assert all(torch.equal(full_state[name], resumed_state[name]) for name in full_state)
+
+
+def test_resume_refuses_a_different_run_and_fresh_runs_refuse_to_overwrite(tmp_path):
+    with pytest.raises(StopAfter):
+        train_tiny(tmp_path, on_epoch=stop_after(1))
+
+    with pytest.raises(FileExistsError, match="resume=True"):
+        train_tiny(tmp_path)
+    changed = CaptionTrainingConfig(epochs=4, batch_size=4, learning_rate=1e-3, warmup_epochs=0.5,
+                                    patience=None, num_workers=0)
+    with pytest.raises(ValueError, match="training config differs"):
+        train_tiny(tmp_path, config=changed, resume=True)
+    with pytest.raises(ValueError, match="decoder name or config differs"):
+        train_tiny(tmp_path, resume=True, decoder=small_decoder(vocab_size=len(VOCAB), num_layers=1))
+    with pytest.raises(FileNotFoundError, match="cannot resume"):
+        train_tiny(tmp_path / "empty", resume=True)
+
+
+def test_early_stopping_keeps_the_best_epoch_and_a_finished_run_resumes_as_done(tmp_path, monkeypatch):
+    val_losses = iter([2.0, 1.0, 1.5, 1.6, 1.7, 1.8])
+    monkeypatch.setattr(caption_trainer, "_validation_loss", lambda *args: next(val_losses))
+    config = CaptionTrainingConfig(epochs=6, batch_size=4, patience=2, num_workers=0)
+
+    summary = train_tiny(tmp_path, config=config)
+    assert summary["stop_reason"] == "early_stopping" and summary["epochs_completed"] == 4
+    assert (summary["best_epoch"], summary["best_val_loss"]) == (2, 1.0)
+    assert read_caption_checkpoint(tmp_path / "best.pt")["epoch"] == 2
+
+    again = train_tiny(tmp_path, config=config, resume=True)  # nothing left to do
+    assert again == summary
+
+
+def test_training_stops_on_a_non_finite_loss(tmp_path, monkeypatch):
+    monkeypatch.setattr(caption_trainer, "_validation_loss", lambda *args: float("nan"))
+    with pytest.raises(FloatingPointError, match="non-finite"):
+        train_tiny(tmp_path)
+
+
+def test_amp_request_falls_back_to_fp32_on_cpu(tmp_path):
+    config = CaptionTrainingConfig(epochs=1, batch_size=4, amp=True, num_workers=0)
+    summary = train_tiny(tmp_path, config=config)
+    assert summary["stop_reason"] == "completed" and math.isfinite(summary["history"][0]["train_loss"])
+
+
+def test_trainer_rejects_wrong_data_and_decoders(tmp_path):
+    train_data, val_data = tiny_data()
+    images = CaptionFeatureDataset(
+        make_dummy_spatial_cache(num_images=3, size=224, split="val"),
+        cache_captions(make_dummy_spatial_cache(num_images=3, size=224, split="val")), VOCAB, mode="images",
+    )
+    with pytest.raises(ValueError, match="'val' partition"):
+        train_tiny(tmp_path, train_data=val_data)
+    with pytest.raises(ValueError, match="'train' partition"):
+        train_tiny(tmp_path, val_data=train_data)
+    with pytest.raises(ValueError, match="mode='pairs'"):
+        train_tiny(tmp_path, val_data=images)
+    with pytest.raises(ValueError, match="CaptionTransformerDecoder"):
+        train_tiny(tmp_path, decoder=DummyCaptionDecoder(vocab_size=len(VOCAB)))
+    with pytest.raises(ValueError, match="vocab_size"):
+        train_tiny(tmp_path, decoder=small_decoder(vocab_size=40))
+    with pytest.raises(TypeError, match="CaptionTrainingConfig"):
+        train_tiny(tmp_path, config={"epochs": 1})
+    assert not (tmp_path / "last.pt").exists()
