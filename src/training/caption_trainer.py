@@ -7,7 +7,7 @@ checkpoints serve every caption decoder registered in ``DECODERS``.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 import hashlib
 import importlib
 import json
@@ -31,6 +31,7 @@ from src.data.captioning import (
     EOS_ID,
     MAX_CAPTION_LEN,
     PAD_ID,
+    SPECIAL_TOKENS,
     TOKENIZER_VERSION,
     CaptionFeatureDataset,
     CaptionVocabulary,
@@ -42,11 +43,13 @@ __all__ = [
     "CHECKPOINT_SCHEMA_VERSION",
     "DECODERS",
     "TRACKING_MODES",
+    "CaptionRunConfig",
     "CaptionTrainingConfig",
     "beam_search",
     "build_caption_decoder",
     "caption_loss",
     "load_caption_checkpoint",
+    "load_caption_run_config",
     "read_caption_checkpoint",
     "save_caption_checkpoint",
     "train_caption_decoder",
@@ -285,6 +288,136 @@ class CaptionTrainingConfig:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+# --- config file -------------------------------------------------------------------
+
+_CONFIG_KEYS = {"task", "data", "model", "training", "decoding", "output_dir"}
+_DATA_KEYS = {"prepared_dir", "cache_dir", "image_size", "min_freq", "max_len", "cache_sha256"}
+_DECODING_KEYS = {"beam_size", "length_penalty", "no_repeat_ngram"}
+_CACHE_PARTITIONS = ("train", "val", "test")
+
+
+@dataclass(frozen=True)
+class CaptionRunConfig:
+    """A checked caption config file such as ``configs/caption_transformer.yaml``.
+
+    ``model`` holds the decoder settings except ``vocab_size`` and ``max_len``,
+    which :meth:`decoder_config` fills in from the vocabulary and ``max_len``,
+    so both decoders share one file layout.
+    """
+
+    decoder: str
+    model: dict[str, Any]
+    training: CaptionTrainingConfig
+    prepared_dir: str
+    cache_dir: str
+    image_size: int
+    min_freq: int
+    max_len: int
+    cache_sha256: dict[str, str | None]
+    beam_size: int
+    length_penalty: float
+    no_repeat_ngram: int
+    output_dir: str
+
+    def decoder_config(self, vocab_size: int) -> dict[str, Any]:
+        """Settings for :func:`build_caption_decoder` once the vocabulary is known."""
+        return {**self.model, "vocab_size": vocab_size, "max_len": self.max_len}
+
+    def cache_path(self, partition: str) -> Path:
+        return Path(self.cache_dir) / f"spatial_{partition}_{self.image_size}.pt"
+
+    def decoding_options(self) -> dict[str, Any]:
+        """Keyword arguments for :func:`beam_search`."""
+        return {"beam_size": self.beam_size, "max_len": self.max_len,
+                "length_penalty": self.length_penalty, "no_repeat_ngram": self.no_repeat_ngram}
+
+
+def _config_section(raw: Mapping[str, Any], name: str, keys: set[str] | None) -> dict[str, Any]:
+    section = raw[name]
+    if not isinstance(section, dict):
+        raise ValueError(f"config section '{name}' must be a mapping")
+    if keys is not None and set(section) != keys:
+        missing, unknown = sorted(keys - set(section)), sorted(set(section) - keys)
+        raise ValueError(f"config section '{name}' has missing keys {missing} and unknown keys {unknown}")
+    return dict(section)
+
+
+def _non_empty_string(value: Any, name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a non-empty string")
+    return value
+
+
+def load_caption_run_config(path: str | Path) -> CaptionRunConfig:
+    """Read a caption YAML config and check every value before any data or model is loaded.
+
+    Every setting must be written out: unknown or missing keys are errors, so
+    a typo or a deleted line can never silently fall back to a code default.
+    The ``model`` keys must be exactly the decoder config dataclass fields
+    (minus ``vocab_size`` and ``max_len``) and are checked by building that
+    class; the ``training`` keys are checked by :class:`CaptionTrainingConfig`.
+    """
+    import yaml
+
+    raw = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(raw, dict) or set(raw) != _CONFIG_KEYS:
+        raise ValueError(f"caption config must have exactly the sections {sorted(_CONFIG_KEYS)}")
+    if raw["task"] != "caption":
+        raise ValueError("caption config must set task: caption")
+    data = _config_section(raw, "data", _DATA_KEYS)
+    model = _config_section(raw, "model", None)
+    # Every training setting must be written out: nothing falls back to a code default.
+    training = _config_section(raw, "training", {field.name for field in fields(CaptionTrainingConfig)})
+    decoding = _config_section(raw, "decoding", _DECODING_KEYS)
+
+    if not _is_int(data["image_size"], 32) or data["image_size"] % 32:
+        raise ValueError("data.image_size must be a positive multiple of 32")
+    if not _is_int(data["min_freq"], 1):
+        raise ValueError("data.min_freq must be an integer >= 1")
+    if not _is_int(data["max_len"], 3):
+        raise ValueError("data.max_len must be an integer >= 3 (<bos>, one word, <eos>)")
+    hashes = data["cache_sha256"]
+    if (not isinstance(hashes, dict) or set(hashes) != set(_CACHE_PARTITIONS)
+            or any(value is not None and (not isinstance(value, str) or len(value) != 64
+                                          or set(value) - set("0123456789abcdef"))
+                   for value in hashes.values())):
+        raise ValueError("data.cache_sha256 must map train, val and test to a lowercase SHA-256 or null")
+
+    decoder = model.pop("decoder", None)
+    _, config_class = _decoder_classes(decoder)
+    if {"vocab_size", "max_len"} & set(model):
+        raise ValueError("model must not set vocab_size or max_len; they come from the vocabulary and data.max_len")
+    # Likewise every decoder setting except the two filled in above.
+    _config_section({"model": model}, "model",
+                    {field.name for field in fields(config_class)} - {"vocab_size", "max_len"})
+    try:
+        config_class(**model, vocab_size=len(SPECIAL_TOKENS) + 1, max_len=data["max_len"])
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"model: {error}") from error
+    try:
+        training_config = CaptionTrainingConfig(**training)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"training: {error}") from error
+    _check_decoding_options(decoding["beam_size"], data["max_len"],
+                            decoding["length_penalty"], decoding["no_repeat_ngram"])
+
+    return CaptionRunConfig(
+        decoder=decoder,
+        model=model,
+        training=training_config,
+        prepared_dir=_non_empty_string(data["prepared_dir"], "data.prepared_dir"),
+        cache_dir=_non_empty_string(data["cache_dir"], "data.cache_dir"),
+        image_size=data["image_size"],
+        min_freq=data["min_freq"],
+        max_len=data["max_len"],
+        cache_sha256=dict(hashes),
+        beam_size=decoding["beam_size"],
+        length_penalty=decoding["length_penalty"],
+        no_repeat_ngram=decoding["no_repeat_ngram"],
+        output_dir=_non_empty_string(raw["output_dir"], "output_dir"),
+    )
 
 
 # --- checkpoints -------------------------------------------------------------------

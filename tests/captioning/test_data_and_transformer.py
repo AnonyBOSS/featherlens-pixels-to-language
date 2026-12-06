@@ -2,15 +2,18 @@
 import hashlib
 import json
 import math
+from pathlib import Path
 import random
 
 import pytest
 import torch
 from torch.utils.data import DataLoader
+import yaml
 
 from src.data.captioning import (
     BOS_ID,
     EOS_ID,
+    MAX_CAPTION_LEN,
     PAD_ID,
     SPECIAL_TOKENS,
     TOKENIZER_VERSION,
@@ -39,6 +42,7 @@ from src.training.caption_trainer import (
     caption_loss,
     load_caption_checkpoint,
     read_caption_checkpoint,
+    load_caption_run_config,
     save_caption_checkpoint,
     train_caption_decoder,
 )
@@ -1227,3 +1231,94 @@ def test_a_tracking_failure_is_recorded_but_never_stops_training(tmp_path, monke
     _, run, _ = mlflow_run(tmp_path)
     assert run.info.status == "FAILED"
     assert read_caption_checkpoint(tmp_path / "last.pt")["epoch"] == 4
+
+
+# --- config file ---------------------------------------------------------------------
+
+
+TRANSFORMER_CONFIG = Path(__file__).resolve().parents[2] / "configs" / "caption_transformer.yaml"
+PUBLISHED_CACHE_SHA256 = {
+    "train": "4b827a2c59c9926ffb103f6cd0d4b85e356ec26158a574fc7f730e5b1aa90592",
+    "val": "c74b0483bda3c6c4f0e381cf5eb296718fec3b766be6df0a035ea0c536844c36",
+    "test": "4627ef49ec3b163a2ee8ae5ad88700d8c96c08a9bb16ffc15033fc96989ec2c6",
+}
+
+
+def test_transformer_config_file_matches_the_plan_and_builds_the_decoder():
+    config = load_caption_run_config(TRANSFORMER_CONFIG)
+
+    # The file spells out the code defaults, which follow the milestone plan.
+    assert config.decoder == "transformer" and config.training == CaptionTrainingConfig()
+    decoder = build_caption_decoder(config.decoder, config.decoder_config(vocab_size=1976))
+    assert isinstance(decoder, CaptionTransformerDecoder)
+    assert decoder.config == CaptionTransformerConfig(vocab_size=1976)
+
+    assert (config.prepared_dir, config.output_dir) == ("preparation", "outputs/cap_transf")
+    assert (config.image_size, config.min_freq, config.max_len) == (224, 2, MAX_CAPTION_LEN)
+    assert config.cache_sha256 == PUBLISHED_CACHE_SHA256
+    assert config.cache_path("val") == Path("outputs/cache/spatial_val_224.pt")
+    assert config.decoding_options() == {"beam_size": 3, "max_len": 36, "length_penalty": 0.7, "no_repeat_ngram": 3}
+
+
+def write_config(tmp_path, change):
+    raw = yaml.safe_load(TRANSFORMER_CONFIG.read_text(encoding="utf-8"))
+    change(raw)
+    path = tmp_path / "caption.yaml"
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        (lambda c: c.update(task="colorization"), "task: caption"),
+        (lambda c: c.pop("decoding"), "exactly the sections"),
+        (lambda c: c.update(extra=1), "exactly the sections"),
+        (lambda c: c["data"].update(min_frequency=2), r"unknown keys \['min_frequency'\]"),
+        (lambda c: c["data"].pop("max_len"), r"missing keys \['max_len'\]"),
+        (lambda c: c["data"].update(image_size=100), "image_size"),
+        (lambda c: c["data"].update(min_freq=0), "min_freq"),
+        (lambda c: c["data"].update(max_len=2), "max_len"),
+        (lambda c: c["data"]["cache_sha256"].update(val="ABC"), "cache_sha256"),
+        (lambda c: c["data"]["cache_sha256"].pop("test"), "cache_sha256"),
+        (lambda c: c["data"].update(cache_dir=""), "cache_dir"),
+        (lambda c: c["model"].update(decoder="gru"), "decoder must be one of"),
+        (lambda c: c["model"].update(vocab_size=2000), "must not set vocab_size"),
+        (lambda c: c["model"].update(nhead=7), "model: d_model must be divisible by nhead"),
+        (lambda c: c["model"].update(n_head=8), r"'model' has missing keys \[\] and unknown keys \['n_head'\]"),
+        (lambda c: c["model"].pop("dropout"), r"'model' has missing keys \['dropout'\]"),
+        (lambda c: c["training"].update(epoch=30), r"'training' has missing keys \[\] and unknown keys \['epoch'\]"),
+        (lambda c: c["training"].pop("weight_decay"), r"'training' has missing keys \['weight_decay'\]"),
+        (lambda c: c["training"].pop("warmup_epochs"), r"'training' has missing keys \['warmup_epochs'\]"),
+        (lambda c: c["training"].pop("grad_clip"), r"'training' has missing keys \['grad_clip'\]"),
+        (lambda c: c["training"].update(patience=0), "training: patience"),
+        (lambda c: c["decoding"].update(beam_size=0), "beam_size"),
+        (lambda c: c["decoding"].update(length_penalty=-1), "length_penalty"),
+        (lambda c: c.update(output_dir=None), "output_dir"),
+    ],
+)
+def test_config_file_rejects_typos_and_bad_values(tmp_path, change, message):
+    with pytest.raises(ValueError, match=message):
+        load_caption_run_config(write_config(tmp_path, change))
+
+
+def test_config_file_writes_out_every_setting_and_null_is_an_explicit_choice(tmp_path):
+    raw = yaml.safe_load(TRANSFORMER_CONFIG.read_text(encoding="utf-8"))
+    assert set(raw["training"]) == set(CaptionTrainingConfig().to_dict())
+    model_fields = set(CaptionTransformerConfig(vocab_size=10).to_dict()) - {"vocab_size", "max_len"}
+    assert set(raw["model"]) == model_fields | {"decoder"}
+    assert (raw["training"]["weight_decay"], raw["training"]["warmup_epochs"], raw["training"]["grad_clip"]) == (
+        0.01, 1.0, 1.0
+    )
+
+    config = load_caption_run_config(write_config(tmp_path, lambda c: c["training"].update(grad_clip=None)))
+    assert config.training.grad_clip is None  # written as null: clipping off on purpose
+
+
+def test_config_file_rejects_exponent_numbers_that_yaml_reads_as_text(tmp_path):
+    text = TRANSFORMER_CONFIG.read_text(encoding="utf-8")
+    assert "learning_rate: 0.0003" in text
+    path = tmp_path / "caption.yaml"
+    path.write_text(text.replace("learning_rate: 0.0003", "learning_rate: 3e-4"), encoding="utf-8")
+    with pytest.raises(ValueError, match="training: learning_rate must be a finite number"):
+        load_caption_run_config(path)
