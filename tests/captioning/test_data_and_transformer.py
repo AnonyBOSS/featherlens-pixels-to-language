@@ -1020,6 +1020,7 @@ def train_tiny(run_dir, config=None, **overrides):
             epochs=4, batch_size=4, learning_rate=3e-3, warmup_epochs=0.5, patience=None, num_workers=0
         ),
         run_dir=run_dir,
+        tracking="json",
     )
     options.update(overrides)
     decoder = options.pop("decoder", None)
@@ -1054,7 +1055,10 @@ def test_training_lowers_the_loss_and_writes_the_run_files(tmp_path):
     assert summary["stop_reason"] == "completed" and summary["epochs_completed"] == 4
     best = min(history, key=lambda row: row["val_loss"])
     assert (summary["best_epoch"], summary["best_val_loss"]) == (best["epoch"], best["val_loss"])
+    tracking = summary.pop("tracking")
     assert json.loads((tmp_path / "history.json").read_text(encoding="utf-8")) == summary
+    assert tracking["mode"] == "json" and tracking["status"] == "disabled" and tracking["run_id"] is None
+    assert not (tmp_path / "mlruns").exists()
 
     assert summary["best_sha256"] == hashlib.sha256((tmp_path / "best.pt").read_bytes()).hexdigest()
     decoder, vocabulary, payload = load_caption_checkpoint(tmp_path / "best.pt", expected_sha256=summary["best_sha256"])
@@ -1147,4 +1151,79 @@ def test_trainer_rejects_wrong_data_and_decoders(tmp_path):
         train_tiny(tmp_path, decoder=small_decoder(vocab_size=40))
     with pytest.raises(TypeError, match="CaptionTrainingConfig"):
         train_tiny(tmp_path, config={"epochs": 1})
-    assert not (tmp_path / "last.pt").exists()
+    with pytest.raises(ValueError, match="tracking must be one of"):
+        train_tiny(tmp_path, tracking="wandb")
+    assert not any(tmp_path.iterdir())  # nothing is written before the inputs are checked
+
+
+# --- MLflow tracking -----------------------------------------------------------------
+
+
+def mlflow_run(run_dir):
+    from mlflow.tracking import MlflowClient
+
+    client = MlflowClient(tracking_uri=(run_dir / "mlruns").resolve().as_uri())
+    tracking = json.loads((run_dir / "tracking.json").read_text(encoding="utf-8"))
+    return client, client.get_run(tracking["run_id"]), tracking
+
+
+def epochs_logged(client, run_id, key):
+    return [(point.step, point.value) for point in sorted(client.get_metric_history(run_id, key), key=lambda p: p.step)]
+
+
+def test_mlflow_logs_params_epoch_metrics_tags_and_history(tmp_path):
+    summary = train_tiny(tmp_path, tracking="mlflow")
+
+    client, run, tracking = mlflow_run(tmp_path)
+    assert summary["tracking"] == tracking and tracking["status"] == "finished" and tracking["errors"] == []
+    assert client.get_experiment(run.info.experiment_id).name == "featherlens-t3-caption"
+    assert run.info.status == "FINISHED"
+    params = run.data.params
+    assert params["decoder"] == "transformer" and params["decoder.d_model"] == "32"
+    assert params["training.learning_rate"] == "0.003" and params["training.patience"] == "None"
+    assert params["vocabulary_sha256"] == VOCAB.sha256 and params["tokenizer_version"] == str(TOKENIZER_VERSION)
+    assert (params["train_images"], params["train_captions"], params["val_images"]) == ("6", "12", "3")
+    for key in ("train_loss", "val_loss", "learning_rate", "seconds"):
+        assert epochs_logged(client, run.info.run_id, key) == [(row["epoch"], row[key]) for row in summary["history"]]
+    tags = run.data.tags
+    assert tags["best_epoch"] == str(summary["best_epoch"]) and tags["best_sha256"] == summary["best_sha256"]
+    assert tags["stop_reason"] == "completed" and tags["device"] == "cpu" and tags["amp_active"] == "False"
+    assert [artifact.path for artifact in client.list_artifacts(run.info.run_id)] == ["history.json"]
+
+
+def test_mlflow_resume_continues_the_same_run_without_duplicate_points(tmp_path):
+    with pytest.raises(StopAfter):
+        train_tiny(tmp_path, tracking="mlflow", on_epoch=stop_after(2))
+    client, run, tracking = mlflow_run(tmp_path)
+    assert run.info.status == "FAILED" and tracking["status"] == "failed"
+    assert [step for step, _ in epochs_logged(client, run.info.run_id, "val_loss")] == [1, 2]
+
+    with pytest.raises(ValueError, match="tracked with 'mlflow', not 'json'"):
+        train_tiny(tmp_path, tracking="json", resume=True)
+    summary = train_tiny(tmp_path, tracking="mlflow", resume=True)
+
+    client, resumed, _ = mlflow_run(tmp_path)
+    assert resumed.info.run_id == run.info.run_id and resumed.info.status == "FINISHED"
+    assert summary["tracking"]["run_id"] == run.info.run_id
+    assert epochs_logged(client, run.info.run_id, "val_loss") == [
+        (row["epoch"], row["val_loss"]) for row in summary["history"]
+    ]  # epochs 1-4, each exactly once
+    assert len(client.search_runs([run.info.experiment_id])) == 1
+
+
+def test_a_tracking_failure_is_recorded_but_never_stops_training(tmp_path, monkeypatch):
+    from mlflow.tracking import MlflowClient
+
+    def broken(*args, **kwargs):
+        raise ConnectionError("disk full")
+
+    monkeypatch.setattr(MlflowClient, "log_metric", broken)
+    with pytest.warns(UserWarning, match="MLflow tracking stopped .*disk full.*training continues"):
+        summary = train_tiny(tmp_path, tracking="mlflow")
+
+    assert summary["stop_reason"] == "completed" and summary["epochs_completed"] == 4
+    assert summary["tracking"]["status"] == "error"
+    assert summary["tracking"]["errors"] == ["ConnectionError: disk full"]
+    _, run, _ = mlflow_run(tmp_path)
+    assert run.info.status == "FAILED"
+    assert read_caption_checkpoint(tmp_path / "last.pt")["epoch"] == 4

@@ -38,8 +38,10 @@ from src.data.captioning import (
 )
 
 __all__ = [
+    "CAPTION_EXPERIMENT",
     "CHECKPOINT_SCHEMA_VERSION",
     "DECODERS",
+    "TRACKING_MODES",
     "CaptionTrainingConfig",
     "beam_search",
     "build_caption_decoder",
@@ -446,12 +448,119 @@ def load_caption_checkpoint(
 LAST_CHECKPOINT = "last.pt"
 BEST_CHECKPOINT = "best.pt"
 HISTORY_FILE = "history.json"
+TRACKING_FILE = "tracking.json"
+TRACKING_MODES = ("mlflow", "json")
+CAPTION_EXPERIMENT = "featherlens-t3-caption"
+_EPOCH_METRICS = ("train_loss", "val_loss", "learning_rate", "seconds")
 
 
 def _write_json(path: Path, value: Any) -> None:
     temporary = path.with_name(path.name + ".tmp")
     temporary.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     os.replace(temporary, path)
+
+
+class _Tracker:
+    """Local MLflow logging under ``run_dir/mlruns``; ``mode="json"`` logs nothing extra.
+
+    Uses only a local ``MlflowClient`` (no server, active run or autologging).
+    A tracking failure is recorded in ``tracking.json`` and warned about, but
+    never stops training. A resumed run continues the same MLflow run and only
+    logs the epochs that are missing.
+    """
+
+    def __init__(self, run_dir: Path, mode: str, *, resume: bool) -> None:
+        self.run_dir, self.client = run_dir, None
+        path = run_dir / TRACKING_FILE
+        saved = json.loads(path.read_text(encoding="utf-8")) if resume and path.is_file() else None
+        if saved is not None and saved["mode"] != mode:
+            raise ValueError(f"cannot resume: the run was tracked with {saved['mode']!r}, not {mode!r}")
+        self.state = saved or {
+            "mode": mode,
+            "experiment": CAPTION_EXPERIMENT,
+            "run_id": None,
+            "status": "disabled" if mode == "json" else "pending",
+            "errors": [],
+        }
+        if mode == "mlflow":
+            self._open()
+        self._save()
+
+    def _save(self) -> None:
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        _write_json(self.run_dir / TRACKING_FILE, self.state)
+
+    def _open(self) -> None:
+        os.environ["MLFLOW_ALLOW_FILE_STORE"] = "true"
+        os.environ["MLFLOW_DISABLE_TELEMETRY"] = "true"
+        os.environ["MLFLOW_DISABLE_AGENT_HINT"] = "1"
+        try:
+            import mlflow
+            from mlflow.tracking import MlflowClient
+        except ImportError as error:
+            raise ImportError("MLflow is not installed; install requirements.txt or use tracking='json'") from error
+        try:
+            client = MlflowClient(tracking_uri=(self.run_dir / "mlruns").resolve().as_uri())
+            if self.state["run_id"]:
+                client.get_run(self.state["run_id"])
+                client.update_run(self.state["run_id"], status="RUNNING")
+            else:
+                experiment = client.get_experiment_by_name(CAPTION_EXPERIMENT)
+                experiment_id = (experiment.experiment_id if experiment
+                                 else client.create_experiment(CAPTION_EXPERIMENT))
+                self.state["run_id"] = client.create_run(experiment_id).info.run_id
+            self.state.update(status="running", version=mlflow.__version__)
+            self.client = client
+        except Exception as error:
+            self._error(error)
+
+    def _error(self, error: Exception) -> None:
+        message = f"{type(error).__name__}: {error}"
+        self.state["errors"].append(message)
+        self.state["status"] = "error"
+        warnings.warn(f"MLflow tracking stopped ({message}); training continues", stacklevel=3)
+        if self.client is not None:
+            try:
+                self.client.set_terminated(self.state["run_id"], status="FAILED")
+            except Exception as termination_error:
+                self.state["errors"].append(f"{type(termination_error).__name__}: {termination_error}")
+        self.client = None
+        self._save()
+
+    def sync(self, params: Mapping[str, Any], history: Sequence[Mapping[str, Any]], tags: Mapping[str, Any]) -> None:
+        """Log params once, every epoch not logged yet, and the current tags."""
+        if self.client is None:
+            return
+        try:
+            run_id = self.state["run_id"]
+            logged_params = self.client.get_run(run_id).data.params
+            for key, value in params.items():
+                if key not in logged_params:
+                    self.client.log_param(run_id, key, value)
+                elif logged_params[key] != str(value):
+                    raise ValueError(f"MLflow parameter differs from the resumed run: {key}")
+            for key in _EPOCH_METRICS:
+                logged = {point.step: point.value for point in self.client.get_metric_history(run_id, key)}
+                for row in history:
+                    if row["epoch"] not in logged:
+                        self.client.log_metric(run_id, key, row[key], step=row["epoch"])
+                    elif logged[row["epoch"]] != row[key]:
+                        raise ValueError(f"MLflow metric differs from the checkpoint history: {key}")
+            for key, value in tags.items():
+                self.client.set_tag(run_id, key, str(value))
+        except Exception as error:
+            self._error(error)
+
+    def finish(self, succeeded: bool, artifacts: Sequence[Path] = ()) -> None:
+        if self.client is not None:
+            try:
+                for path in artifacts:
+                    self.client.log_artifact(self.state["run_id"], str(path))
+                self.client.set_terminated(self.state["run_id"], status="FINISHED" if succeeded else "FAILED")
+                self.state["status"] = "finished" if succeeded else "failed"
+            except Exception as error:
+                self._error(error)
+        self._save()
 
 
 def _warmup_cosine(total_steps: int, warmup_steps: int) -> Callable[[int], float]:
@@ -566,17 +675,22 @@ def train_caption_decoder(
     run_dir: str | Path,
     device: str | torch.device = "cpu",
     resume: bool = False,
+    tracking: str = "mlflow",
     on_epoch: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Train a caption decoder with teacher forcing and keep the lowest-val-loss weights.
 
     After every epoch, ``run_dir`` gets ``last.pt`` (weights plus optimizer,
     scheduler, AMP scaler and RNG state, for ``resume=True``), ``best.pt`` when
-    the val loss improves, and ``history.json``; then ``on_epoch(row)`` is
-    called. The shuffle order depends only on ``seed`` and the epoch number, so
-    a resumed run continues exactly as if it had never stopped. Returns the
-    summary written to ``history.json``.
+    the val loss improves, and ``history.json``; the epoch is logged to the
+    local MLflow experiment ``featherlens-t3-caption`` (``tracking="json"``
+    skips MLflow), and then ``on_epoch(row)`` is called. The shuffle order
+    depends only on ``seed`` and the epoch number, so a resumed run continues
+    exactly as if it had never stopped. Returns the ``history.json`` summary
+    plus the ``tracking`` state.
     """
+    if tracking not in TRACKING_MODES:
+        raise ValueError(f"tracking must be one of {TRACKING_MODES}")
     if not isinstance(config, CaptionTrainingConfig):
         raise TypeError("config must be a CaptionTrainingConfig")
     if not isinstance(vocabulary, CaptionVocabulary):
@@ -636,51 +750,80 @@ def train_caption_decoder(
         random.seed(config.seed)
         torch.manual_seed(config.seed)
 
+    tracker = _Tracker(run_dir, tracking, resume=resume)
+    params = {
+        "decoder": decoder_name,
+        **{f"decoder.{key}": value for key, value in decoder.config.to_dict().items()},
+        **{f"training.{key}": value for key, value in config.to_dict().items()},
+        "vocab_size": len(vocabulary),
+        "vocabulary_sha256": vocabulary.sha256,
+        "tokenizer_version": TOKENIZER_VERSION,
+        "train_images": len(train_data.image_ids),
+        "train_captions": len(train_data),
+        "val_images": len(val_data.image_ids),
+        "val_captions": len(val_data),
+    }
+    # Tags may change between resumed sessions (another GPU); params may not.
+    runtime_tags = {"device": device.type, "amp_active": use_amp, "torch_version": torch.__version__}
     checkpoint_options = dict(decoder_name=decoder_name, decoder=decoder, vocabulary=vocabulary, training_config=config)
-    for epoch in range(len(history) + 1, config.epochs + 1):
-        if stop_reason is not None:
-            break
-        started = time.perf_counter()
-        train_generator.manual_seed(config.seed + epoch)
-        train_loss = _train_epoch(decoder, train_loader, optimizer, scheduler, scaler, device, config, use_amp)
-        val_loss = _validation_loss(decoder, val_loader, device, use_amp)
-        if not (math.isfinite(train_loss) and math.isfinite(val_loss)):
-            raise FloatingPointError(f"epoch {epoch} produced a non-finite loss (train {train_loss}, val {val_loss})")
-        history.append({
-            "epoch": epoch,
-            "train_loss": train_loss,
-            "val_loss": val_loss,
-            "learning_rate": scheduler.get_last_lr()[0],
-            "seconds": round(time.perf_counter() - started, 3),
-        })
+    try:
+        for epoch in range(len(history) + 1, config.epochs + 1):
+            if stop_reason is not None:
+                break
+            started = time.perf_counter()
+            train_generator.manual_seed(config.seed + epoch)
+            train_loss = _train_epoch(decoder, train_loader, optimizer, scheduler, scaler, device, config, use_amp)
+            val_loss = _validation_loss(decoder, val_loader, device, use_amp)
+            if not (math.isfinite(train_loss) and math.isfinite(val_loss)):
+                raise FloatingPointError(
+                    f"epoch {epoch} produced a non-finite loss (train {train_loss}, val {val_loss})"
+                )
+            history.append({
+                "epoch": epoch,
+                "train_loss": train_loss,
+                "val_loss": val_loss,
+                "learning_rate": scheduler.get_last_lr()[0],
+                "seconds": round(time.perf_counter() - started, 3),
+            })
 
-        if val_loss < best_val_loss:
-            best_epoch, best_val_loss, bad_epochs = epoch, val_loss, 0
-            save_caption_checkpoint(best_path, history=history, **checkpoint_options)
-        else:
-            bad_epochs += 1
-        if config.patience is not None and bad_epochs >= config.patience:
-            stop_reason = "early_stopping"
-        elif epoch == config.epochs:
-            stop_reason = "completed"
+            if val_loss < best_val_loss:
+                best_epoch, best_val_loss, bad_epochs = epoch, val_loss, 0
+                save_caption_checkpoint(best_path, history=history, **checkpoint_options)
+            else:
+                bad_epochs += 1
+            if config.patience is not None and bad_epochs >= config.patience:
+                stop_reason = "early_stopping"
+            elif epoch == config.epochs:
+                stop_reason = "completed"
 
-        save_caption_checkpoint(last_path, history=history, training_state={
-            "optimizer_state": optimizer.state_dict(),
-            "scheduler_state": scheduler.state_dict(),
-            "scaler_state": scaler.state_dict(),
-            "rng_state": _capture_rng(),
-            "best_epoch": best_epoch,
-            "best_val_loss": best_val_loss,
-            "epochs_without_improvement": bad_epochs,
-            "stop_reason": stop_reason,
-        }, **checkpoint_options)
-        _write_json(run_dir / HISTORY_FILE, _summary(decoder_name, history, best_epoch, best_val_loss,
-                                                     stop_reason, best_path))
-        if on_epoch is not None:
-            on_epoch(dict(history[-1]))
+            save_caption_checkpoint(last_path, history=history, training_state={
+                "optimizer_state": optimizer.state_dict(),
+                "scheduler_state": scheduler.state_dict(),
+                "scaler_state": scaler.state_dict(),
+                "rng_state": _capture_rng(),
+                "best_epoch": best_epoch,
+                "best_val_loss": best_val_loss,
+                "epochs_without_improvement": bad_epochs,
+                "stop_reason": stop_reason,
+            }, **checkpoint_options)
+            summary = _summary(decoder_name, history, best_epoch, best_val_loss, stop_reason, best_path)
+            _write_json(run_dir / HISTORY_FILE, summary)
+            tracker.sync(params, history, {**runtime_tags, **_summary_tags(summary)})
+            if on_epoch is not None:
+                on_epoch(dict(history[-1]))
+    except BaseException:
+        tracker.finish(succeeded=False)  # a resumed run reopens the same MLflow run
+        raise
 
+    summary = _summary(decoder_name, history, best_epoch, best_val_loss, stop_reason, best_path)
+    tracker.sync(params, history, {**runtime_tags, **_summary_tags(summary)})
+    tracker.finish(succeeded=True, artifacts=[run_dir / HISTORY_FILE])
     decoder.eval()
-    return _summary(decoder_name, history, best_epoch, best_val_loss, stop_reason, best_path)
+    return {**summary, "tracking": dict(tracker.state)}
+
+
+def _summary_tags(summary: Mapping[str, Any]) -> dict[str, Any]:
+    return {key: summary[key] for key in ("stop_reason", "best_epoch", "best_val_loss", "best_sha256")}
 
 
 def _summary(
