@@ -80,7 +80,7 @@ def train_captions(*captions_per_image):
         ("a black-and-white bird", "a black and white bird"),
         ("short\u2013billed, long\u2014tailed", "short billed long tailed"),
         ("the bird\u2019s wings are grey", "the bird's wings are grey"),
-        ("  has 2 wingbars;  and a (tiny) bill!! ", "has wingbars and a tiny bill"),
+        ("  has 2 wingbars;  and a (tiny) bill!! ", "has two wingbars and a tiny bill"),
         ("--- 123 ...", ""),
     ],
 )
@@ -92,6 +92,39 @@ def test_clean_caption_lowercases_splits_hyphens_and_drops_punctuation(raw, expe
 def test_tokenize_caption_rejects_non_strings():
     with pytest.raises(TypeError):
         tokenize_caption(None)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("0 eyes", "zero eyes"),
+        ("2 wingbars", "two wingbars"),
+        ("has 3-4 spots", "has three four spots"),
+        ("about 12 cm", "about twelve cm"),
+        ("20 feathers", "twenty feathers"),
+        ("25 cm long", "twenty five cm long"),
+        ("about 40 percent", "about forty percent"),
+        ("07 toes", "seven toes"),
+        ("100 or 1000", "one hundred or one thousand"),
+        ("the 2nd and 3rd primaries", "the second and third primaries"),
+        ("3cm wide", "three cm wide"),
+        ("2stripes", "two stripes"),
+        ("1.5 inches", "inches"),
+        ("12345 birds", "birds"),
+        ("the 21st bird", "the bird"),
+    ],
+)
+def test_numbers_are_spelled_out_or_dropped(raw, expected):
+    assert clean_caption(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    ["A red-winged bird.", "has 2 wingbars", "the 2nd and 3rd", "the bird\u2019s 07 toes", "1.5 inches", "--- 123"],
+)
+def test_cleaning_is_idempotent(raw):
+    # Stored references are cleaned once; scoring tokenizes them again and must get the same words.
+    assert tokenize_caption(clean_caption(raw)) == tokenize_caption(raw)
 
 
 # --- vocabulary ---------------------------------------------------------------
@@ -320,6 +353,28 @@ def test_dataset_respects_max_len():
     cache = make_dummy_spatial_cache(num_images=3, size=224, split="val")
     dataset = CaptionFeatureDataset(cache, cache_captions(cache), VOCAB, max_len=5)
     assert max(len(dataset[i]["tokens"]) for i in range(len(dataset))) == 5
+
+
+def test_references_for_scoring_are_never_unk_mapped_or_truncated():
+    cache = make_dummy_spatial_cache(num_images=3, size=224, split="val")
+    long_caption = " ".join(["a red bird with a plumed crest"] * 7)  # 49 words; with/plumed/crest not in VOCAB
+    captions = SplitCaptions("val", {
+        1: (clean_caption(long_caption),),
+        2: (clean_caption("A Cerulean-Warbler!"),),
+        3: (clean_caption("a red bird"),),
+    })
+    images = CaptionFeatureDataset(cache, captions, VOCAB, mode="images", max_len=36)
+    pairs = CaptionFeatureDataset(cache, captions, VOCAB, mode="pairs", max_len=36)
+
+    # Scoring side: exactly tokenize_caption's words, all 49 kept, unknown words kept as words.
+    assert images[0]["references"] == (clean_caption(long_caption),)
+    assert len(images[0]["references"][0].split()) == 49
+    assert images[1]["references"] == ("a cerulean warbler",)
+    assert all("<unk>" not in reference for item in images for reference in item["references"])
+    # Training side: the same captions are <unk>-mapped and truncated to max_len.
+    assert len(pairs[0]["tokens"]) == 36
+    assert UNK_ID in pairs[0]["tokens"].tolist()
+    assert pairs[1]["tokens"].tolist() == [BOS_ID, 4, UNK_ID, UNK_ID, EOS_ID]
 
 
 def test_dataset_rejects_mismatched_caches_and_captions():
