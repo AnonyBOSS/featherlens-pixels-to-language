@@ -27,6 +27,7 @@ __all__ = [
     "MAX_CAPTION_LEN",
     "PAD_ID",
     "SPECIAL_TOKENS",
+    "TOKENIZER_VERSION",
     "UNK_ID",
     "CaptionFeatureDataset",
     "CaptionVocabulary",
@@ -49,6 +50,9 @@ SPECIAL_TOKENS = (PAD_TOKEN, BOS_TOKEN, EOS_TOKEN, UNK_TOKEN)
 PAD_ID, BOS_ID, EOS_ID, UNK_ID = range(len(SPECIAL_TOKENS))
 MAX_CAPTION_LEN = 36
 VOCAB_SCHEMA_VERSION = 1
+# Bump whenever ``tokenize_caption`` output changes, so checkpoints trained on
+# the old word splitting are rejected instead of silently mis-encoding captions.
+TOKENIZER_VERSION = 1
 DATASET_MODES = ("pairs", "images")
 
 _PARTITIONS = ("train", "val", "test")
@@ -58,23 +62,70 @@ _OUTPUT_STRIDE = 32
 _HYPHENS = re.compile(r"[-\u2010\u2011\u2012\u2013\u2014\u2015\u2212]")
 # Curly and modifier apostrophes, normalized to a plain "'".
 _APOSTROPHES = re.compile(r"[\u2018\u2019\u02bc`]")
-# A word is a run of letters (no digits or "_"), optionally joined by internal
-# apostrophes: "bird", "bird's". Everything else separates words.
-_WORD = re.compile(r"[^\W\d_]+(?:'[^\W\d_]+)*")
+# A token is either a number or a word:
+# - number: digits, optionally a decimal part ("1.5") or an ordinal suffix
+#   ("2nd") that is not the start of a longer word;
+# - word: a run of letters (no digits or "_"), optionally joined by internal
+#   apostrophes: "bird", "bird's".
+# Everything else (punctuation, symbols, spaces) separates tokens.
+_TOKEN = re.compile(
+    r"(?P<number>\d+(?:[.,]\d+)?)(?:(?P<ordinal>st|nd|rd|th)(?![^\W\d_]))?"
+    r"|(?P<word>[^\W\d_]+(?:'[^\W\d_]+)*)"
+)
+_ONES = (
+    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+    "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen",
+)
+_TENS = {2: "twenty", 3: "thirty", 4: "forty", 5: "fifty", 6: "sixty", 7: "seventy", 8: "eighty", 9: "ninety"}
+_ORDINALS = {
+    1: "first", 2: "second", 3: "third", 4: "fourth", 5: "fifth",
+    6: "sixth", 7: "seventh", 8: "eighth", 9: "ninth", 10: "tenth",
+}
+
+
+def _number_words(digits: str, *, ordinal: bool) -> tuple[str, ...]:
+    """Spell out a number token, or return ``()`` to drop it.
+
+    Whole numbers 0-99 ("2" -> "two", "25" -> "twenty five"), 100 and 1000
+    are spelled out, as are ordinals 1st-10th ("2nd" -> "second"). Decimals,
+    larger numbers, and other ordinals are dropped.
+    """
+    if not digits.isdigit():
+        return ()
+    number = int(digits)
+    if ordinal:
+        return (_ORDINALS[number],) if number in _ORDINALS else ()
+    if number < len(_ONES):
+        return (_ONES[number],)
+    if number < 100:
+        tens, ones = divmod(number, 10)
+        return (_TENS[tens],) if ones == 0 else (_TENS[tens], _ONES[ones])
+    if number == 100:
+        return ("one", "hundred")
+    if number == 1000:
+        return ("one", "thousand")
+    return ()
 
 
 def tokenize_caption(text: str) -> tuple[str, ...]:
-    """Split a caption into lowercase alphabetic words.
+    """Split a caption into lowercase words.
 
     Hyphenated compounds become separate words (``black-and-white`` gives
-    ``black and white``), internal apostrophes are kept, and every other
-    punctuation mark or digit is dropped.
+    ``black and white``), internal apostrophes are kept, numbers are spelled
+    out (``2 wingbars`` gives ``two wingbars``), and punctuation is dropped.
+    The output is already clean, so tokenizing it again returns it unchanged.
     """
     if not isinstance(text, str):
         raise TypeError("caption must be a string")
     normalized = unicodedata.normalize("NFC", text).casefold()
     normalized = _APOSTROPHES.sub("'", _HYPHENS.sub(" ", normalized))
-    return tuple(_WORD.findall(normalized))
+    tokens: list[str] = []
+    for match in _TOKEN.finditer(normalized):
+        if match["word"]:
+            tokens.append(match["word"])
+        else:
+            tokens.extend(_number_words(match["number"], ordinal=match["ordinal"] is not None))
+    return tuple(tokens)
 
 
 def clean_caption(text: str) -> str:
@@ -348,6 +399,7 @@ class CaptionFeatureDataset(Dataset):
                 f"{len(missing)} cached images without captions, {len(extra)} captioned images not cached"
             )
 
+        self.partition = captions.partition
         self.features = cache["features"]
         self.image_ids = image_ids
         self.mode = mode

@@ -1,0 +1,47 @@
+# Task 3 Model A: Transformer cross-attention caption decoder over frozen tiny.pt spatial tokens.
+# Train:  python -m src.cli train --task caption --config configs/caption_transformer.yaml
+#                 --prepared-dir preparation --run-dir outputs/cap_transf
+# Write small numbers as decimals (0.0003): YAML reads 3e-4 as text, which is rejected.
+task: caption
+
+data:
+  prepared_dir: "preparation"       # classification manifest; --prepared-dir overrides it
+  cache_dir: "outputs/cache"        # spatial_{split}_{image_size}.pt from the frozen encoder
+  image_size: 224
+  min_freq: 2                       # train-only vocabulary keeps words seen at least twice
+  max_len: 36                       # <bos> + up to 34 words + <eos>
+  cache_sha256:                     # published SHA-256 of each cache; null skips the check
+    train: "4b827a2c59c9926ffb103f6cd0d4b85e356ec26158a574fc7f730e5b1aa90592"
+    val: "c74b0483bda3c6c4f0e381cf5eb296718fec3b766be6df0a035ea0c536844c36"
+    test: "4627ef49ec3b163a2ee8ae5ad88700d8c96c08a9bb16ffc15033fc96989ec2c6"
+
+model:
+  decoder: "transformer"            # "transformer" or "lstm"; vocab_size and max_len are filled in
+  feature_dim: 768
+  d_model: 256
+  nhead: 8
+  num_layers: 3
+  dim_feedforward: 1024
+  dropout: 0.25
+  max_grid_size: 14
+  tie_embeddings: true
+
+training:
+  epochs: 30
+  batch_size: 128
+  learning_rate: 0.0003             # AdamW, linear warmup then cosine decay to zero
+  weight_decay: 0.01
+  warmup_epochs: 1.0
+  label_smoothing: 0.1
+  grad_clip: 1.0                    # null disables clipping
+  patience: 5                       # epochs without a lower val loss; null disables early stopping
+  amp: true                         # float16 autocast on CUDA only
+  num_workers: 2
+  seed: 42
+
+decoding:
+  beam_size: 3                      # 1 is greedy decoding
+  length_penalty: 0.7
+  no_repeat_ngram: 3                # 0 disables the n-gram block
+
+output_dir: "outputs/cap_transf"    # --run-dir overrides it
