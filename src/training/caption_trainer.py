@@ -48,6 +48,8 @@ __all__ = [
     "beam_search",
     "build_caption_decoder",
     "caption_loss",
+    "evaluate_caption_loss",
+    "generate_captions",
     "load_caption_checkpoint",
     "load_caption_run_config",
     "read_caption_checkpoint",
@@ -333,6 +335,10 @@ class CaptionRunConfig:
         return {"beam_size": self.beam_size, "max_len": self.max_len,
                 "length_penalty": self.length_penalty, "no_repeat_ngram": self.no_repeat_ngram}
 
+    def to_dict(self) -> dict[str, Any]:
+        """Plain values only (the training config becomes a dict), safe to store in a checkpoint."""
+        return asdict(self)
+
 
 def _config_section(raw: Mapping[str, Any], name: str, keys: set[str] | None) -> dict[str, Any]:
     section = raw[name]
@@ -425,7 +431,7 @@ def load_caption_run_config(path: str | Path) -> CaptionRunConfig:
 CHECKPOINT_SCHEMA_VERSION = 1
 _CHECKPOINT_KEYS = {
     "schema_version", "tokenizer_version", "decoder", "vocabulary", "vocabulary_sha256",
-    "training_config", "epoch", "history", "model_state", "training_state",
+    "training_config", "epoch", "history", "model_state", "training_state", "run_config",
 }
 
 
@@ -472,6 +478,8 @@ def _validate_checkpoint(payload: Any) -> CaptionVocabulary:
         raise ValueError("Invalid caption checkpoint model state")
     if payload["training_state"] is not None and not isinstance(payload["training_state"], dict):
         raise ValueError("Invalid caption checkpoint training state")
+    if payload["run_config"] is not None and not isinstance(payload["run_config"], dict):
+        raise ValueError("Invalid caption checkpoint run config")
     return vocabulary
 
 
@@ -484,12 +492,15 @@ def save_caption_checkpoint(
     training_config: CaptionTrainingConfig,
     history: Sequence[Mapping[str, Any]],
     training_state: Mapping[str, Any] | None = None,
+    run_config: Mapping[str, Any] | None = None,
 ) -> str:
     """Atomically write a decoder checkpoint and its ``.sha256`` sidecar.
 
     ``history`` holds one row per completed epoch, each with an ``epoch`` key
     counting from 1. ``training_state`` (optimizer, scheduler, RNG, ...) is only
-    needed to resume training. Returns the checkpoint file's SHA-256.
+    needed to resume training. ``run_config`` (``CaptionRunConfig.to_dict()``)
+    records where the data lives and how to decode, so evaluation needs only
+    the checkpoint. Returns the checkpoint file's SHA-256.
     """
     decoder_class, _ = _decoder_classes(decoder_name)
     if type(decoder) is not decoder_class:
@@ -509,6 +520,7 @@ def save_caption_checkpoint(
         "history": [dict(row) for row in history],
         "model_state": {name: tensor.detach().cpu() for name, tensor in decoder.state_dict().items()},
         "training_state": dict(training_state) if isinstance(training_state, Mapping) else training_state,
+        "run_config": dict(run_config) if isinstance(run_config, Mapping) else run_config,
     }
     _validate_checkpoint(payload)
 
@@ -810,6 +822,7 @@ def train_caption_decoder(
     resume: bool = False,
     tracking: str = "mlflow",
     on_epoch: Callable[[dict[str, Any]], None] | None = None,
+    run_config: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Train a caption decoder with teacher forcing and keep the lowest-val-loss weights.
 
@@ -819,7 +832,8 @@ def train_caption_decoder(
     local MLflow experiment ``featherlens-t3-caption`` (``tracking="json"``
     skips MLflow), and then ``on_epoch(row)`` is called. The shuffle order
     depends only on ``seed`` and the epoch number, so a resumed run continues
-    exactly as if it had never stopped. Returns the ``history.json`` summary
+    exactly as if it had never stopped. ``run_config`` is stored in both
+    checkpoints for later evaluation. Returns the ``history.json`` summary
     plus the ``tracking`` state.
     """
     if tracking not in TRACKING_MODES:
@@ -898,7 +912,8 @@ def train_caption_decoder(
     }
     # Tags may change between resumed sessions (another GPU); params may not.
     runtime_tags = {"device": device.type, "amp_active": use_amp, "torch_version": torch.__version__}
-    checkpoint_options = dict(decoder_name=decoder_name, decoder=decoder, vocabulary=vocabulary, training_config=config)
+    checkpoint_options = dict(decoder_name=decoder_name, decoder=decoder, vocabulary=vocabulary,
+                              training_config=config, run_config=run_config)
     try:
         for epoch in range(len(history) + 1, config.epochs + 1):
             if stop_reason is not None:
@@ -977,3 +992,49 @@ def _summary(
         "best_sha256": _sidecar(best_path).read_text(encoding="ascii").strip(),
         "history": [dict(row) for row in history],
     }
+
+
+# --- evaluation --------------------------------------------------------------------
+
+
+def evaluate_caption_loss(
+    decoder: nn.Module,
+    dataset: CaptionFeatureDataset,
+    *,
+    batch_size: int = 64,
+    device: str | torch.device = "cpu",
+) -> float:
+    """Plain cross-entropy per caption token over a pairs-mode dataset, in fp32 eval mode."""
+    if not isinstance(dataset, CaptionFeatureDataset) or dataset.mode != "pairs":
+        raise ValueError("loss evaluation needs a pairs-mode CaptionFeatureDataset")
+    loader = DataLoader(dataset, batch_size=batch_size, shuffle=False, collate_fn=collate_captions)
+    return _validation_loss(decoder, loader, torch.device(device), use_amp=False)
+
+
+@torch.no_grad()
+def generate_captions(
+    decoder: nn.Module,
+    dataset: CaptionFeatureDataset,
+    vocabulary: CaptionVocabulary,
+    *,
+    batch_size: int = 64,
+    device: str | torch.device = "cpu",
+    **decoding: Any,
+) -> list[dict[str, Any]]:
+    """Caption every image of an images-mode dataset with ``decoder.generate``.
+
+    ``decoding`` (``beam_size``, ``max_len``, ``length_penalty``,
+    ``no_repeat_ngram``) is passed to ``generate``. Each result holds the
+    ``image_id``, the generated ``caption`` text and the cleaned ``references``.
+    """
+    if not isinstance(dataset, CaptionFeatureDataset) or dataset.mode != "images":
+        raise ValueError("caption generation needs an images-mode CaptionFeatureDataset")
+    device = torch.device(device)
+    decoder.eval()
+    loader = DataLoader(dataset, batch_size=batch_size, shuffle=False, collate_fn=collate_captions)
+    results: list[dict[str, Any]] = []
+    for batch in loader:
+        token_ids = decoder.generate(batch["features"].to(device), **decoding)
+        for image_id, ids, references in zip(batch["image_ids"].tolist(), token_ids.cpu(), batch["references"]):
+            results.append({"image_id": image_id, "caption": vocabulary.decode(ids), "references": list(references)})
+    return results
