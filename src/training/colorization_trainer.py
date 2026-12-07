@@ -1,11 +1,20 @@
 """Training config, masked Lab loss, and AMP training loop for colorization."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+import json
 import math
+import os
+from pathlib import Path
+import random
 
+import numpy as np
 import torch
 import torch.nn.functional as F
+from torch.utils.data import DataLoader
+
+# From src/models/colorization.py: the ConvNeXt-Tiny U-Net model
+from src.models.colorization import ConvNeXtColorizer
 
 _LOSS_TYPES = ("l1", "mse")
 
@@ -78,3 +87,166 @@ def masked_color_loss(
         pad_loss = (pixel_err * pad_mask).sum() / pad_total
         return content_weight * content_loss + (1.0 - content_weight) * pad_loss
     return content_loss
+
+
+def _set_seed(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def build_colorization_optimizer(
+    model: ConvNeXtColorizer, config: ColorizationTrainConfig
+) -> torch.optim.AdamW:
+    """Create AdamW with separate learning rates for decoder and unfrozen encoder."""
+    # Called from src/models/colorization.py: separates decoder vs. unfrozen encoder weights
+    param_groups = [
+        {"params": model.decoder_parameters(), "lr": config.decoder_lr},
+    ]
+    encoder_params = model.encoder_parameters()
+    if encoder_params:
+        param_groups.append({"params": encoder_params, "lr": config.encoder_lr})
+    return torch.optim.AdamW(param_groups, weight_decay=config.weight_decay)
+
+
+def run_colorization_epoch(
+    model: ConvNeXtColorizer,
+    loader: DataLoader,
+    config: ColorizationTrainConfig,
+    *,
+    device: torch.device,
+    optimizer: torch.optim.Optimizer | None = None,
+    scaler: torch.amp.GradScaler | None = None,
+) -> float:
+    """Run one full train (optimizer != None) or validation (optimizer is None) epoch."""
+    training = optimizer is not None
+    use_amp = config.amp and device.type == "cuda"
+    model.train(training)
+
+    total_loss = 0.0
+    total_samples = 0
+
+    with torch.set_grad_enabled(training):
+        for batch in loader:
+            encoder_input = batch["encoder_input"].to(device, non_blocking=True)
+            l_norm = batch["l_norm"].to(device, non_blocking=True)
+            ab_target = batch["ab_target"].to(device, non_blocking=True)
+            content_mask = batch["content_mask"].to(device, non_blocking=True)
+
+            if training:
+                optimizer.zero_grad(set_to_none=True)
+
+            with torch.amp.autocast("cuda", enabled=use_amp):
+                ab_pred = model(encoder_input, l_norm)
+                loss = masked_color_loss(
+                    ab_pred,
+                    ab_target,
+                    content_mask,
+                    loss_type=config.loss_type,
+                    content_weight=config.content_weight,
+                )
+
+            if training:
+                if scaler is not None and use_amp:
+                    scaler.scale(loss).backward()
+                    scaler.step(optimizer)
+                    scaler.update()
+                else:
+                    loss.backward()
+                    optimizer.step()
+
+            batch_size = encoder_input.shape[0]
+            total_loss += float(loss.detach().item()) * batch_size
+            total_samples += batch_size
+
+    if total_samples == 0:
+        raise ValueError("DataLoader produced zero samples")
+    return total_loss / total_samples
+
+
+def _log_to_mlflow(
+    run_dir: Path, config: ColorizationTrainConfig, history: list[dict[str, float]]
+) -> None:
+    """Log params and per-epoch losses to local MLflow (featherlens-t2-color)."""
+    os.environ["MLFLOW_ALLOW_FILE_STORE"] = "true"
+    os.environ["MLFLOW_DISABLE_TELEMETRY"] = "true"
+    import mlflow
+
+    mlflow.set_tracking_uri((run_dir / "mlruns").as_uri())
+    mlflow.set_experiment("featherlens-t2-color")
+    with mlflow.start_run():
+        mlflow.log_params({k: str(v) for k, v in asdict(config).items()})
+        for row in history:
+            epoch = int(row["epoch"])
+            mlflow.log_metrics(
+                {"train_loss": row["train_loss"], "val_loss": row["val_loss"]},
+                step=epoch,
+            )
+
+
+def train_colorization(
+    model: ConvNeXtColorizer,
+    train_loader: DataLoader,
+    val_loader: DataLoader,
+    config: ColorizationTrainConfig,
+    *,
+    run_dir: str | Path,
+    device: str | torch.device = "cpu",
+    log_mlflow: bool = False,
+) -> dict[str, object]:
+    """Train ConvNeXtColorizer, save best.pt / last.pt / history.json, and return summary."""
+    _set_seed(config.seed)
+    target_device = torch.device(device)
+    out_dir = Path(run_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Called from src/models/colorization.py: unfreezes selected backbone blocks if requested
+    if config.unfreeze_stages:
+        model.unfreeze_encoder_stages(config.unfreeze_stages)
+    model.to(target_device)
+
+    optimizer = build_colorization_optimizer(model, config)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=config.epochs)
+    use_amp = config.amp and target_device.type == "cuda"
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+
+    best_val_loss = float("inf")
+    history: list[dict[str, float]] = []
+
+    for epoch in range(1, config.epochs + 1):
+        train_loss = run_colorization_epoch(
+            model, train_loader, config, device=target_device, optimizer=optimizer, scaler=scaler
+        )
+        val_loss = run_colorization_epoch(
+            model, val_loader, config, device=target_device
+        )
+        scheduler.step()
+
+        row = {"epoch": epoch, "train_loss": train_loss, "val_loss": val_loss}
+        history.append(row)
+
+        payload = {
+            "epoch": epoch,
+            "model_state_dict": model.state_dict(),
+            "config": asdict(config),
+            "train_loss": train_loss,
+            "val_loss": val_loss,
+            "best_val_loss": min(best_val_loss, val_loss),
+        }
+        torch.save(payload, out_dir / "last.pt")
+        if val_loss < best_val_loss:
+            best_val_loss = val_loss
+            torch.save(payload, out_dir / "best.pt")
+
+    (out_dir / "history.json").write_text(json.dumps(history, indent=2) + "\n", encoding="utf-8")
+    if log_mlflow:
+        _log_to_mlflow(out_dir, config, history)
+
+    return {
+        "best_val_loss": best_val_loss,
+        "best_checkpoint": str(out_dir / "best.pt"),
+        "history": history,
+    }
+
