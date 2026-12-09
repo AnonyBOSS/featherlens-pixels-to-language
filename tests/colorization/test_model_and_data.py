@@ -12,9 +12,12 @@ import torch
 
 from src import cli
 from src.data.colorization import (
+    CachedColorizationDataset,
     CubColorizationDataset,
+    export_colorization_cache,
     lab_to_rgb,
     make_colorization_loaders,
+    prepare_colorization_batch,
     prepare_colorization_sample,
     rgb_to_lab,
 )
@@ -151,3 +154,26 @@ def test_cli_colorization_predict_and_test_guard(tmp_path):
         "evaluate", "--task", "colorization",
         "--checkpoint", str(ckpt), "--partition", "test",
     ]) == 1
+
+
+def test_cached_dataset_and_batch_prep(tmp_path):
+    source = SimpleNamespace(
+        spec=_SOURCES["train"],
+        dataset=[{"image": _png_ref((200, 50, 50))}, {"image": _png_ref((50, 50, 200))}],
+    )
+    manifest = [
+        {"partition": "train", "eligible": True, "source_row": 0, "image_id": "img_0"},
+        {"partition": "train", "eligible": True, "source_row": 1, "image_id": "img_1"},
+    ]
+    cache_path = export_colorization_cache(
+        source, manifest, partition="train", image_size=224, output_path=tmp_path / "train.pt"
+    )
+    ds = CachedColorizationDataset(cache_path)
+    loader = make_colorization_loaders({"train": ds}, batch_size=2)["train"]
+    batch = next(iter(loader))
+    ready = prepare_colorization_batch(batch, device=torch.device("cpu"), training=True, flip_prob=0.5)
+    assert ready["encoder_input"].shape == (2, 3, 224, 224)
+    assert ready["l_norm"].shape == (2, 1, 224, 224)
+    assert ready["ab_target"].shape == (2, 2, 224, 224)
+    assert ready["content_mask"].shape == (2, 1, 224, 224)
+

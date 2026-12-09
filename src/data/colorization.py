@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 import random
 from typing import Any
 
@@ -251,9 +252,118 @@ def make_colorization_loaders(
             drop_last=False,
             num_workers=num_workers,
             pin_memory=pin_memory,
+            persistent_workers=(num_workers > 0),
             generator=generator,
             worker_init_fn=_seed_worker,
         )
     return loaders
+
+
+class CachedColorizationDataset(Dataset):
+    """Fast RAM-cached dataset holding pre-padded uint8 RGB images and boolean masks."""
+
+    def __init__(self, cache_path: str | Path) -> None:
+        payload = torch.load(Path(cache_path), map_location="cpu", weights_only=True)
+        self.rgb_u8: torch.Tensor = payload["rgb_u8"]
+        self.content_mask: torch.Tensor = payload["content_mask"]
+        self.image_ids: list[str] = list(payload["image_ids"])
+
+    def __len__(self) -> int:
+        return len(self.image_ids)
+
+    def __getitem__(self, index: int) -> dict[str, Any]:
+        return {
+            "rgb_u8": self.rgb_u8[index],
+            "content_mask": self.content_mask[index],
+            "image_id": self.image_ids[index],
+        }
+
+
+def export_colorization_cache(
+    source: CubSource,
+    manifest: Sequence[Mapping[str, Any]],
+    *,
+    partition: str,
+    image_size: int = 224,
+    output_path: str | Path,
+) -> Path:
+    """Decode, fit, and pad all images in a split once into a compact uint8 .pt file."""
+    destination = Path(output_path)
+    if destination.is_file():
+        return destination
+
+    if partition not in ("train", "val", "test"):
+        raise ValueError("partition must be train, val, or test")
+    official = "test" if partition == "test" else "train"
+    if source.spec != _SOURCES[official]:
+        raise ValueError("Partition requires the matching pinned official source")
+
+    rows = sorted(
+        (dict(r) for r in manifest if r.get("partition") == partition and r.get("eligible") is True),
+        key=lambda r: r["source_row"],
+    )
+    if not rows:
+        raise ValueError(f"No prepared rows in partition {partition}")
+
+    n = len(rows)
+    print(f"Building {partition} image cache ({n} images) -> {destination}...", flush=True)
+    rgb_u8 = torch.empty((n, 3, image_size, image_size), dtype=torch.uint8)
+    masks = torch.empty((n, 1, image_size, image_size), dtype=torch.bool)
+    image_ids: list[str] = []
+
+    for i, row in enumerate(rows):
+        raw = source.dataset[row["source_row"]]
+        with load_rgb(raw["image"]) as img:
+            canvas, mask_np, _ = fit_and_pad_with_mask(img, size=image_size)
+        arr = np.asarray(canvas, dtype=np.uint8)
+        rgb_u8[i] = torch.from_numpy(arr).permute(2, 0, 1)
+        masks[i, 0] = torch.from_numpy(mask_np)
+        image_ids.append(row["image_id"])
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(
+        {"rgb_u8": rgb_u8, "content_mask": masks, "image_ids": image_ids},
+        destination,
+    )
+    return destination
+
+
+def prepare_colorization_batch(
+    batch: Mapping[str, Any],
+    *,
+    device: torch.device,
+    training: bool = False,
+    flip_prob: float = 0.5,
+) -> dict[str, torch.Tensor]:
+    """Move a batch to device, computing Lab inputs/targets on GPU if cached uint8."""
+    if "encoder_input" in batch:
+        return {
+            "encoder_input": batch["encoder_input"].to(device, non_blocking=True),
+            "l_norm": batch["l_norm"].to(device, non_blocking=True),
+            "ab_target": batch["ab_target"].to(device, non_blocking=True),
+            "content_mask": batch["content_mask"].to(device, non_blocking=True),
+        }
+
+    rgb = batch["rgb_u8"].to(device, non_blocking=True).float() / 255.0
+    mask = batch["content_mask"].to(device, non_blocking=True).float()
+
+    if training and flip_prob > 0.0:
+        flip = torch.rand((rgb.shape[0], 1, 1, 1), device=device) < flip_prob
+        rgb = torch.where(flip, rgb.flip(-1), rgb)
+        mask = torch.where(flip, mask.flip(-1), mask)
+
+    lab = rgb_to_lab(rgb)
+    l_norm = (lab[:, 0:1] / 100.0).clamp(0.0, 1.0)
+    ab_target = lab[:, 1:3] / 128.0
+    mean = _IMAGENET_MEAN.to(device=device).unsqueeze(0)
+    std = _IMAGENET_STD.to(device=device).unsqueeze(0)
+    encoder_input = (l_norm.repeat(1, 3, 1, 1) - mean) / std
+    return {
+        "encoder_input": encoder_input,
+        "l_norm": l_norm,
+        "ab_target": ab_target,
+        "content_mask": mask,
+    }
+
 
 

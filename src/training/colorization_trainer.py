@@ -13,6 +13,9 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
+# From src/data/colorization.py: moves/converts cached or precomputed batches on device
+from src.data.colorization import prepare_colorization_batch
+
 # From src/models/colorization.py: the ConvNeXt-Tiny U-Net model
 from src.models.colorization import ConvNeXtColorizer
 
@@ -30,6 +33,7 @@ class ColorizationTrainConfig:
     loss_type: str = "l1"                  # "l1" or "mse" (for Task 2 ablation)
     content_weight: float = 0.90           # 90% real photo pixels, 10% white padding
     unfreeze_stages: tuple[int, ...] = ()  # () = frozen tiny.pt; (6, 7) = partial fine-tune
+    flip_prob: float = 0.5
     amp: bool = True
     seed: int = 42
 
@@ -130,10 +134,13 @@ def run_colorization_epoch(
 
     with torch.set_grad_enabled(training):
         for batch in loader:
-            encoder_input = batch["encoder_input"].to(device, non_blocking=True)
-            l_norm = batch["l_norm"].to(device, non_blocking=True)
-            ab_target = batch["ab_target"].to(device, non_blocking=True)
-            content_mask = batch["content_mask"].to(device, non_blocking=True)
+            ready = prepare_colorization_batch(
+                batch, device=device, training=training, flip_prob=config.flip_prob
+            )
+            encoder_input = ready["encoder_input"]
+            l_norm = ready["l_norm"]
+            ab_target = ready["ab_target"]
+            content_mask = ready["content_mask"]
 
             if training:
                 optimizer.zero_grad(set_to_none=True)

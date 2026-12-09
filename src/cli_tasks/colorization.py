@@ -14,9 +14,11 @@ import yaml
 # From src/cli_tasks/__init__.py (Ahmed): registers this task and checks test-split guard
 from src.cli_tasks import enforce_official_test_guard, register_task
 
-# From src/data/colorization.py: builds Lab inputs, datasets, and DataLoaders
+# From src/data/colorization.py: builds Lab inputs, caches, datasets, and DataLoaders
 from src.data.colorization import (
+    CachedColorizationDataset,
     CubColorizationDataset,
+    export_colorization_cache,
     make_colorization_loaders,
     prepare_colorization_sample,
 )
@@ -51,7 +53,9 @@ def _load_yaml(path: Path) -> dict[str, Any]:
     return data
 
 
-def _train_config_from_dict(raw: dict[str, Any]) -> ColorizationTrainConfig:
+def _train_config_from_dict(
+    raw: dict[str, Any], *, flip_prob: float = 0.5
+) -> ColorizationTrainConfig:
     return ColorizationTrainConfig(
         epochs=int(raw.get("epochs", 25)),
         decoder_lr=float(raw.get("decoder_lr", 3e-4)),
@@ -60,6 +64,7 @@ def _train_config_from_dict(raw: dict[str, Any]) -> ColorizationTrainConfig:
         loss_type=str(raw.get("loss_type", "l1")),
         content_weight=float(raw.get("content_weight", 0.90)),
         unfreeze_stages=tuple(int(s) for s in raw.get("unfreeze_stages", ())),
+        flip_prob=float(raw.get("flip_prob", flip_prob)),
         amp=bool(raw.get("amp", True)),
         seed=int(raw.get("seed", 42)),
     )
@@ -85,17 +90,35 @@ class ColorizationTaskHandler:
         seed = int(data_cfg.get("seed", 42))
 
         device = _resolve_device(getattr(args, "device", None))
-        manifest = load_classification_manifest(prepared_dir)
-        source = load_cub_split("train")
+        cache_dir = data_cfg.get("cache_dir")
 
-        train_ds = CubColorizationDataset(
-            source, manifest, partition="train",
-            image_size=image_size, training=True, flip_prob=flip_prob,
-        )
-        val_ds = CubColorizationDataset(
-            source, manifest, partition="val",
-            image_size=image_size, training=False,
-        )
+        if cache_dir:
+            cache_root = Path(cache_dir)
+            train_cache = cache_root / f"color_train_{image_size}.pt"
+            val_cache = cache_root / f"color_val_{image_size}.pt"
+            if not train_cache.is_file() or not val_cache.is_file():
+                manifest = load_classification_manifest(prepared_dir)
+                source = load_cub_split("train")
+                export_colorization_cache(
+                    source, manifest, partition="train", image_size=image_size, output_path=train_cache
+                )
+                export_colorization_cache(
+                    source, manifest, partition="val", image_size=image_size, output_path=val_cache
+                )
+            train_ds = CachedColorizationDataset(train_cache)
+            val_ds = CachedColorizationDataset(val_cache)
+        else:
+            manifest = load_classification_manifest(prepared_dir)
+            source = load_cub_split("train")
+            train_ds = CubColorizationDataset(
+                source, manifest, partition="train",
+                image_size=image_size, training=True, flip_prob=flip_prob,
+            )
+            val_ds = CubColorizationDataset(
+                source, manifest, partition="val",
+                image_size=image_size, training=False,
+            )
+
         loaders = make_colorization_loaders(
             {"train": train_ds, "val": val_ds},
             batch_size=batch_size,
@@ -111,7 +134,7 @@ class ColorizationTaskHandler:
             freeze_backbone=bool(model_cfg.get("freeze_backbone", True)),
             device=device,
         )
-        t_cfg = _train_config_from_dict(train_cfg)
+        t_cfg = _train_config_from_dict(train_cfg, flip_prob=flip_prob)
         log_mlflow = (
             getattr(args, "tracking", "mlflow") == "mlflow"
             and bool(train_cfg.get("log_mlflow", True))
