@@ -172,9 +172,10 @@ def _log_to_mlflow(
     """Log params and per-epoch losses to local MLflow (featherlens-t2-color)."""
     os.environ["MLFLOW_ALLOW_FILE_STORE"] = "true"
     os.environ["MLFLOW_DISABLE_TELEMETRY"] = "true"
+    os.environ["MLFLOW_DISABLE_AGENT_HINT"] = "1"
     import mlflow
 
-    mlflow.set_tracking_uri((run_dir / "mlruns").as_uri())
+    mlflow.set_tracking_uri((run_dir.resolve() / "mlruns").as_uri())
     mlflow.set_experiment("featherlens-t2-color")
     with mlflow.start_run():
         mlflow.log_params({k: str(v) for k, v in asdict(config).items()})
@@ -226,6 +227,10 @@ def train_colorization(
 
         row = {"epoch": epoch, "train_loss": train_loss, "val_loss": val_loss}
         history.append(row)
+        print(
+            f"Epoch {epoch}/{config.epochs} - train_loss={train_loss:.4f} val_loss={val_loss:.4f}",
+            flush=True,
+        )
 
         payload = {
             "epoch": epoch,
