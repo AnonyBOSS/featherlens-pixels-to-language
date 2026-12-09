@@ -21,7 +21,7 @@ training:
   weight_decay: 0.0001
   loss_type: "l1"            # "l1" or "mse"
   content_weight: 0.90       # 90% real photo pixels, 10% white padding
-  unfreeze_stages: [6, 7]    # [] for frozen tiny.pt, [6, 7] for partial fine-tune
+  unfreeze_stages: []        # [] for frozen tiny.pt (winner), [6, 7] for partial fine-tune
   amp: true
   seed: 42
   log_mlflow: true
