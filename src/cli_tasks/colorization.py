@@ -152,7 +152,7 @@ class ColorizationTaskHandler:
         checkpoint_path = Path(args.checkpoint or "outputs/color_run/best.pt")
         device = _resolve_device(getattr(args, "device", None))
 
-        ckpt = torch.load(checkpoint_path, map_location=device, weights_only=False)
+        ckpt = torch.load(checkpoint_path, map_location=device, weights_only=True)
         t_cfg = _train_config_from_dict(ckpt.get("config", {}))
 
         model = ConvNeXtColorizer(load_weights=False, freeze_backbone=True, device=device)
@@ -192,7 +192,7 @@ class ColorizationTaskHandler:
         output_path = Path(args.output or "outputs/colorized.png")
         device = _resolve_device(getattr(args, "device", None))
 
-        ckpt = torch.load(checkpoint_path, map_location=device, weights_only=False)
+        ckpt = torch.load(checkpoint_path, map_location=device, weights_only=True)
         model = ConvNeXtColorizer(load_weights=False, freeze_backbone=True, device=device)
         model.load_state_dict(ckpt["model_state_dict"])
         model.to(device)

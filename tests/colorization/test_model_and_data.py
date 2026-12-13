@@ -131,7 +131,7 @@ def test_masked_loss_and_trainer_smoke(tmp_path):
 
     assert (tmp_path / "best.pt").is_file()
     assert (tmp_path / "last.pt").is_file()
-    assert len(json.loads((tmp_path / "history.json").read_text())) == 1
+    assert len(json.loads((tmp_path / "history.json").read_text(encoding="utf-8"))) == 1
     assert summary["best_val_loss"] >= 0.0
 
 
