@@ -983,3 +983,224 @@ def test_blip_caption_generator_wrapper_handles_processor_and_model():
     assert proc.seen_modes == ["RGB"]
     assert model.seen_kwargs["max_new_tokens"] == 20
     assert model.seen_kwargs["num_beams"] == 5
+
+
+# --- Stage 4B: Caption visualization & explainability plots ----------------------
+
+
+def _assert_valid_png(path) -> None:
+    from PIL import Image
+
+    assert path.is_file()
+    assert path.stat().st_size > 0
+    with Image.open(path) as img:
+        assert img.format == "PNG"
+        assert img.mode in {"RGB", "RGBA"}
+        assert img.size[0] > 0 and img.size[1] > 0
+
+
+def test_plot_caption_training_curves_renders_png_and_validates(tmp_path):
+    from src.visualization.caption_plots import plot_caption_training_curves
+
+    histories = {
+        "Transformer": [
+            {"epoch": 1, "train_loss": 4.2, "val_loss": 3.8},
+            {"epoch": 2, "train_loss": 3.3, "val_loss": 3.1},
+            {"epoch": 3, "train_loss": 2.9, "val_loss": 3.2},
+        ],
+        "LSTM + Bahdanau": [
+            {"epoch": 1, "train_loss": 4.5, "val_loss": 4.0},
+            {"epoch": 2, "train_loss": 3.6, "val_loss": 3.4},
+            {"epoch": 3, "train_loss": 3.1, "val_loss": 3.25},
+        ],
+    }
+    out = plot_caption_training_curves(histories, tmp_path / "nested" / "curves.png")
+    _assert_valid_png(out)
+
+    with pytest.raises(ValueError):
+        plot_caption_training_curves({}, tmp_path / "empty.png")
+    with pytest.raises(ValueError):
+        plot_caption_training_curves({"M": []}, tmp_path / "empty_list.png")
+    with pytest.raises(ValueError, match="missing 'val_loss'"):
+        plot_caption_training_curves(
+            {"M": [{"epoch": 1, "train_loss": 1.0}]}, tmp_path / "missing.png"
+        )
+    with pytest.raises(ValueError, match="finite"):
+        plot_caption_training_curves(
+            {"M": [{"epoch": 1, "train_loss": float("nan"), "val_loss": 1.0}]},
+            tmp_path / "nan.png",
+        )
+
+
+def test_plot_caption_metric_comparison_renders_png_and_validates(tmp_path):
+    from src.visualization.caption_plots import plot_caption_metric_comparison
+
+    results = {
+        "Transformer": {"bleu_1": 0.72, "bleu_4": 0.31, "rouge_l": 0.54},
+        "LSTM + Bahdanau": {"bleu_1": 0.69, "bleu_4": 0.28, "rouge_l": 0.51},
+        "Zero-Shot BLIP": {"bleu_1": 0.45, "bleu_4": 0.12, "rouge_l": 0.38},
+    }
+    out = plot_caption_metric_comparison(results, tmp_path / "metrics.png")
+    _assert_valid_png(out)
+
+    with pytest.raises(ValueError):
+        plot_caption_metric_comparison({}, tmp_path / "empty.png")
+    with pytest.raises(ValueError):
+        plot_caption_metric_comparison(results, tmp_path / "empty_metrics.png", metrics=[])
+    with pytest.raises(ValueError, match="missing metric 'bleu_4'"):
+        plot_caption_metric_comparison({"A": {"bleu_1": 0.5}}, tmp_path / "missing.png")
+    with pytest.raises(ValueError, match="finite"):
+        plot_caption_metric_comparison(
+            {"A": {"bleu_1": float("nan"), "bleu_4": 0.1, "rouge_l": 0.2}},
+            tmp_path / "nan.png",
+        )
+
+
+def test_plot_attention_grid_renders_7x7_and_handles_constant_weights(tmp_path):
+    import numpy as np
+    from PIL import Image
+    from src.visualization.caption_plots import plot_attention_grid
+
+    img = Image.new("RGB", (320, 200), (80, 140, 200))
+    try:
+        tokens = ["a", "red", "bird", "sits", "<eos>"]
+        attn = np.full((5, 49), 1.0 / 49.0, dtype=np.float32)  # constant/uniform map
+        attn[1, 24] = 0.4  # non-uniform step
+        out = plot_attention_grid(
+            img,
+            tokens,
+            attn,
+            tmp_path / "attn_grid.png",
+            title="Attention Overlay",
+        )
+        _assert_valid_png(out)
+
+        # Reject non-square L=50
+        with pytest.raises(ValueError, match="perfect square"):
+            plot_attention_grid(
+                img, tokens, np.ones((5, 50)), tmp_path / "bad_square.png"
+            )
+        # Reject len(tokens) != T
+        with pytest.raises(ValueError, match="len\\(tokens\\)"):
+            plot_attention_grid(
+                img, tokens[:-1], attn, tmp_path / "bad_len.png"
+            )
+    finally:
+        img.close()
+
+
+def test_lstm_generate_with_attention_integrates_directly_with_plot_attention_grid(
+    tmp_path,
+):
+    from PIL import Image
+    from src.data.captioning import SPECIAL_TOKENS, CaptionVocabulary
+    from src.visualization.caption_plots import plot_attention_grid
+
+    vocab = CaptionVocabulary(
+        tokens=SPECIAL_TOKENS + ("a", "red", "bird", "with", "wings"), min_freq=1
+    )
+    decoder = _small_rnn(vocab_size=len(vocab))
+    feats = _rnn_feats(batch=1, tokens=49, dtype=torch.float32)
+    ids, attn_weights = decoder.generate_with_attention(feats, beam_size=1)
+
+    predicted_tokens = [vocab.tokens[int(tok)] for tok in ids[0, 1:].tolist()]
+    assert len(predicted_tokens) == attn_weights.shape[1]
+
+    img = Image.new("RGB", (240, 180), (40, 90, 160))
+    try:
+        out = plot_attention_grid(
+            img,
+            predicted_tokens,
+            attn_weights[0],
+            tmp_path / "lstm_explainability.png",
+        )
+        _assert_valid_png(out)
+    finally:
+        img.close()
+
+
+def test_plot_qualitative_panel_renders_three_rows_and_validates(tmp_path):
+    from PIL import Image
+    from src.visualization.caption_plots import plot_qualitative_panel
+
+    images = [
+        Image.new("RGB", (300, 220), (180, 40, 40)),
+        Image.new("RGB", (220, 300), (40, 120, 180)),
+        Image.new("RGB", (250, 250), (200, 180, 50)),
+    ]
+    try:
+        samples = [
+            {
+                "image": images[0],
+                "label": "Best (ROUGE-L=0.72)",
+                "references": [
+                    "a bright red bird with black wings perched on a branch",
+                    "this small bird has a red breast and dark tail",
+                ],
+                "predictions": {
+                    "Transformer": "a bright red bird with black wings",
+                    "LSTM+Attn": "a red bird perched on a branch",
+                    "BLIP": "a small red bird sitting on a tree branch",
+                },
+            },
+            {
+                "image": images[1],
+                "label": "Median (ROUGE-L=0.45)",
+                "references": ["a blue bird with a white throat and short beak"],
+                "predictions": {
+                    "Transformer": "a blue bird with dark wings",
+                    "LSTM+Attn": "a small blue bird on a branch",
+                },
+            },
+            {
+                "image": images[2],
+                "label": "Color Hallucination (ROUGE-L=0.21)",
+                "references": ["a yellow warbler with olive back and dark eyes"],
+                "predictions": {
+                    "Transformer": "a brown sparrow sitting on a twig",
+                    "LSTM+Attn": "a white bird with black wings",
+                },
+            },
+        ]
+        out = plot_qualitative_panel(samples, tmp_path / "qualitative.png")
+        _assert_valid_png(out)
+
+        with pytest.raises(ValueError):
+            plot_qualitative_panel([], tmp_path / "empty.png")
+        with pytest.raises(TypeError):
+            plot_qualitative_panel(
+                [{"image": "not_pil", "label": "X", "references": ["r"], "predictions": {"M": "p"}}],
+                tmp_path / "bad_img.png",
+            )
+        with pytest.raises(ValueError, match="references"):
+            plot_qualitative_panel(
+                [{"image": images[0], "label": "X", "references": [], "predictions": {"M": "p"}}],
+                tmp_path / "empty_refs.png",
+            )
+    finally:
+        for img in images:
+            img.close()
+
+
+def test_select_qualitative_indices_deterministic_and_disjoint():
+    from src.visualization.caption_plots import select_qualitative_indices
+
+    scores = [0.10, 0.95, 0.45, 0.50, 0.20, 0.85, 0.55, 0.30]
+    selected = select_qualitative_indices(scores, num_best=2, num_median=2, num_worst=2)
+    assert selected["best"] == [1, 5]
+    assert selected["worst"] == [0, 4]
+    assert len(selected["median"]) == 2
+    all_chosen = selected["best"] + selected["median"] + selected["worst"]
+    assert len(all_chosen) == len(set(all_chosen)) == 6
+    assert set(selected["median"]).issubset({2, 3, 6, 7})
+
+    # Small dataset edge case: len(scores) < num_best + num_median + num_worst
+    small = select_qualitative_indices([0.2, 0.9, 0.5], num_best=2, num_median=2, num_worst=2)
+    assert small["best"] == [1, 2]
+    assert small["worst"] == [0]
+    assert small["median"] == []
+
+    with pytest.raises(ValueError):
+        select_qualitative_indices([])
+    with pytest.raises(ValueError, match="finite"):
+        select_qualitative_indices([0.5, float("nan")])
