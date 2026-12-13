@@ -630,3 +630,356 @@ def test_lstm_end_to_end_one_epoch_trainer_and_checkpoint_reload(tmp_path):
     feats = _rnn_feats(batch=2)
     tokens = _rnn_tokens(batch=2, vocab_size=len(vocab))
     torch.testing.assert_close(reloaded(feats, tokens), decoder(feats, tokens))
+
+
+# --- Stage 4A: Zero-shot BLIP benchmark --------------------------------------------
+
+
+def test_blip_benchmark_config_defaults_round_trip_and_validation():
+    from src.evaluation.caption_benchmark import BlipBenchmarkConfig
+
+    cfg = BlipBenchmarkConfig()
+    assert cfg.model_id == "Salesforce/blip-image-captioning-base"
+    assert (cfg.batch_size, cfg.max_new_tokens, cfg.num_beams, cfg.device, cfg.max_samples) == (
+        16,
+        36,
+        3,
+        "auto",
+        None,
+    )
+    assert BlipBenchmarkConfig(**cfg.to_dict()) == cfg
+    assert cfg.resolve_device().type in {"cpu", "cuda"}
+    assert BlipBenchmarkConfig(device="cpu").resolve_device().type == "cpu"
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"model_id": ""}, "model_id"),
+        ({"model_id": "   "}, "model_id"),
+        ({"batch_size": 0}, "batch_size"),
+        ({"batch_size": True}, "batch_size"),
+        ({"max_new_tokens": 0}, "max_new_tokens"),
+        ({"num_beams": -1}, "num_beams"),
+        ({"device": ""}, "device"),
+        ({"device": "not_a_device_xyz"}, "invalid device"),
+        ({"max_samples": 0}, "max_samples"),
+        ({"max_samples": False}, "max_samples"),
+    ],
+)
+def test_blip_benchmark_config_rejects_invalid_values(overrides, message):
+    from src.evaluation.caption_benchmark import BlipBenchmarkConfig
+
+    with pytest.raises(ValueError, match=message):
+        BlipBenchmarkConfig(**overrides)
+
+
+def test_importing_caption_benchmark_does_not_import_transformers(monkeypatch):
+    import importlib
+    import sys
+
+    monkeypatch.setitem(sys.modules, "transformers", None)
+    module = importlib.import_module("src.evaluation.caption_benchmark")
+    importlib.reload(module)
+    assert hasattr(module, "run_blip_benchmark")
+
+
+def test_blip_generator_raises_helpful_import_error_when_transformers_missing(monkeypatch):
+    import sys
+    from src.evaluation.caption_benchmark import BlipBenchmarkConfig, BlipCaptionGenerator
+
+    monkeypatch.setitem(sys.modules, "transformers", None)
+    with pytest.raises(ImportError, match="requirements-benchmarks.txt"):
+        BlipCaptionGenerator(BlipBenchmarkConfig(device="cpu"))
+
+
+def _make_png_bytes(color=(120, 180, 220)) -> bytes:
+    from io import BytesIO
+    from PIL import Image
+
+    buf = BytesIO()
+    Image.new("RGB", (16, 16), color=color).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+class _FakeBenchmarkSource:
+    """Offline stand-in for CubSource supporting both iter_records() and dataset[row]."""
+
+    def __init__(self, source_split: str, descriptions: list[str], png_bytes: bytes):
+        from src.data.source import ImageRecord, SourceSpec, parse_captions
+
+        self.spec = SourceSpec(f"fake/CUB_{source_split}", source_split, "rev")
+        self.descriptions = descriptions
+        self._records = []
+        self.dataset = []
+        for source_row, description in enumerate(descriptions):
+            image_id = self.spec.image_id(source_row)
+            record = ImageRecord(
+                image_id=image_id,
+                source_repo=self.spec.repo_id,
+                source_revision=self.spec.revision,
+                source_split=self.spec.source_split,
+                source_row=source_row,
+                source_id=source_row,
+                file_name=f"{source_split}_{source_row}.png",
+                class_id=0,
+                class_name="Bird",
+            )
+            self._records.append((record, parse_captions(description, image_id=image_id)))
+            self.dataset.append(
+                {
+                    "image": {"bytes": png_bytes},
+                    "id": source_row,
+                    "file_name": record.file_name,
+                    "label": 0,
+                    "description": description,
+                }
+            )
+
+    def iter_records(self):
+        return iter(self._records)
+
+
+class _FakeBatchGenerator:
+    def __init__(self, outputs: list[str]):
+        self.outputs = outputs
+        self.batch_sizes: list[int] = []
+        self.offset = 0
+
+    def generate_batch(self, images):
+        self.batch_sizes.append(len(images))
+        chunk = self.outputs[self.offset : self.offset + len(images)]
+        self.offset += len(images)
+        return chunk
+
+
+def test_blip_official_test_guard_blocks_before_touching_data_or_generator():
+    from src.evaluation.caption_benchmark import BlipBenchmarkConfig, run_blip_benchmark
+
+    class _FailIfCalledGenerator:
+        def generate_batch(self, images):
+            raise AssertionError("generator must not be called")
+
+    with pytest.raises(ValueError, match="--allow-official-test"):
+        run_blip_benchmark(
+            "missing_prepared_dir",
+            partition="test",
+            config=BlipBenchmarkConfig(device="cpu"),
+            allow_official_test=False,
+            generator=_FailIfCalledGenerator(),
+        )
+
+
+def test_blip_alignment_checks_and_partition_isolation():
+    from src.evaluation.caption_benchmark import BlipBenchmarkConfig, run_blip_benchmark
+
+    png = _make_png_bytes()
+    train_source = _FakeBenchmarkSource(
+        "train",
+        ["a red bird\n" * 10, "a blue bird\n" * 10, "a green bird\n" * 10],
+        png,
+    )
+    test_source = _FakeBenchmarkSource(
+        "test",
+        ["a yellow test bird\n" * 10, "a black test bird\n" * 10],
+        png,
+    )
+    manifest = [
+        {
+            "image_id": train_source.spec.image_id(0),
+            "partition": "train",
+            "source_row": 0,
+            "source_split": "train",
+        },
+        {
+            "image_id": train_source.spec.image_id(1),
+            "partition": "val",
+            "source_row": 1,
+            "source_split": "train",
+        },
+        {
+            "image_id": test_source.spec.image_id(0),
+            "partition": "test",
+            "source_row": 0,
+            "source_split": "test",
+        },
+    ]
+
+    # Identity mismatch raises ValueError
+    bad_id = [dict(manifest[1], image_id="hf:wrong@rev:train:1")]
+    with pytest.raises(ValueError, match="identity"):
+        run_blip_benchmark(
+            "unused",
+            partition="val",
+            config=BlipBenchmarkConfig(device="cpu"),
+            generator=_FakeBatchGenerator(["a blue bird"]),
+            source=train_source,
+            manifest_rows=bad_id,
+        )
+
+    # source_split mismatch raises ValueError
+    bad_split = [dict(manifest[1], source_split="test")]
+    with pytest.raises(ValueError, match="from the train source"):
+        run_blip_benchmark(
+            "unused",
+            partition="val",
+            config=BlipBenchmarkConfig(device="cpu"),
+            generator=_FakeBatchGenerator(["a blue bird"]),
+            source=train_source,
+            manifest_rows=bad_split,
+        )
+
+    # Overlapping source_row=0 across train and test selects only requested partition
+    val_gen = _FakeBatchGenerator(["a blue bird"])
+    val_report = run_blip_benchmark(
+        "unused",
+        partition="val",
+        config=BlipBenchmarkConfig(device="cpu"),
+        generator=val_gen,
+        source=train_source,
+        manifest_rows=manifest,
+    )
+    assert val_report["num_samples"] == 1
+    assert val_report["metrics"]["rouge_l"] == pytest.approx(1.0)
+
+    test_gen = _FakeBatchGenerator(["a yellow test bird"])
+    test_report = run_blip_benchmark(
+        "unused",
+        partition="test",
+        config=BlipBenchmarkConfig(device="cpu"),
+        allow_official_test=True,
+        generator=test_gen,
+        source=test_source,
+        manifest_rows=manifest,
+    )
+    assert test_report["num_samples"] == 1
+    assert test_report["metrics"]["bleu_4"] == pytest.approx(1.0)
+
+
+def test_blip_benchmark_end_to_end_outputs_and_max_samples(tmp_path):
+    import json
+    from src.evaluation.caption_benchmark import BlipBenchmarkConfig, run_blip_benchmark
+    from src.evaluation.caption_metrics import evaluate_captions
+
+    png = _make_png_bytes()
+    source = _FakeBenchmarkSource(
+        "train",
+        [
+            "a small red bird sits on a branch\n" * 10,
+            "a blue bird with white belly\n" * 10,
+            "a yellow warbler on a twig\n" * 10,
+        ],
+        png,
+    )
+    manifest = [
+        {
+            "image_id": source.spec.image_id(row),
+            "partition": "val",
+            "source_row": row,
+            "source_split": "train",
+        }
+        for row in range(3)
+    ]
+
+    # Cap at 2 samples with batch_size=1 to verify batching and max_samples
+    hyps = ["A small red bird sits on a branch!", "a green frog"]
+    gen = _FakeBatchGenerator(hyps)
+    cfg = BlipBenchmarkConfig(batch_size=1, max_samples=2, device="cpu")
+    out_dir = tmp_path / "blip_val"
+
+    report = run_blip_benchmark(
+        "unused",
+        partition="val",
+        output_dir=out_dir,
+        config=cfg,
+        generator=gen,
+        source=source,
+        manifest_rows=manifest,
+    )
+    assert gen.batch_sizes == [1, 1]
+    assert report["num_samples"] == 2
+    assert report["partition"] == "val"
+    assert report["model_id"] == "Salesforce/blip-image-captioning-base"
+    assert report["config"]["max_samples"] == 2
+
+    expected_metrics = evaluate_captions(
+        hyps,
+        [
+            ("a small red bird sits on a branch",) * 10,
+            ("a blue bird with white belly",) * 10,
+        ],
+    )
+    assert report["metrics"] == pytest.approx(expected_metrics)
+
+    metrics_file = out_dir / "blip_val_metrics.json"
+    preds_file = out_dir / "blip_val_predictions.jsonl"
+    assert metrics_file.is_file() and preds_file.is_file()
+
+    saved_metrics = json.loads(metrics_file.read_text(encoding="utf-8"))
+    assert saved_metrics["num_samples"] == 2
+    assert saved_metrics["metrics"]["bleu_4"] == pytest.approx(expected_metrics["bleu_4"])
+
+    pred_lines = [
+        json.loads(line)
+        for line in preds_file.read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(pred_lines) == 2
+    expected_keys = {
+        "source_row",
+        "image_id",
+        "partition",
+        "hypothesis",
+        "cleaned_hypothesis",
+        "references",
+        "rouge_l",
+    }
+    assert set(pred_lines[0]) == expected_keys
+    assert pred_lines[0]["source_row"] == 0
+    assert pred_lines[0]["cleaned_hypothesis"] == "a small red bird sits on a branch"
+    assert len(pred_lines[0]["references"]) == 10
+    assert pred_lines[0]["rouge_l"] == pytest.approx(1.0)
+    assert pred_lines[1]["rouge_l"] == pytest.approx(2 / 9)
+
+
+def test_blip_caption_generator_wrapper_handles_processor_and_model():
+    from PIL import Image
+    from src.evaluation.caption_benchmark import BlipBenchmarkConfig, BlipCaptionGenerator
+
+    class _FakeProcessor:
+        def __init__(self):
+            self.seen_modes = []
+
+        def __call__(self, images, return_tensors):
+            assert return_tensors == "pt"
+            self.seen_modes = [img.mode for img in images]
+            return {"pixel_values": torch.zeros(len(images), 3, 16, 16)}
+
+        def batch_decode(self, output_ids, skip_special_tokens):
+            assert skip_special_tokens is True
+            return [" a red bird " for _ in range(output_ids.shape[0])]
+
+    class _FakeModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.seen_kwargs = None
+
+        def generate(self, **kwargs):
+            self.seen_kwargs = kwargs
+            return torch.ones(kwargs["pixel_values"].shape[0], 4, dtype=torch.int64)
+
+    proc = _FakeProcessor()
+    model = _FakeModel()
+    gen = BlipCaptionGenerator(
+        BlipBenchmarkConfig(max_new_tokens=20, num_beams=5, device="cpu"),
+        processor=proc,
+        model=model,
+    )
+    rgba = Image.new("RGBA", (8, 8), (255, 0, 0, 128))
+    try:
+        out = gen.generate_batch([rgba])
+    finally:
+        rgba.close()
+    assert out == ["a red bird"]
+    assert proc.seen_modes == ["RGB"]
+    assert model.seen_kwargs["max_new_tokens"] == 20
+    assert model.seen_kwargs["num_beams"] == 5
