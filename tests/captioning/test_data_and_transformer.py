@@ -7,6 +7,7 @@ import math
 from pathlib import Path
 import random
 
+from PIL import Image
 import pytest
 import torch
 from torch.utils.data import DataLoader
@@ -35,6 +36,7 @@ from src.data.captioning import (
 from src import cli, cli_tasks
 from src.cli_tasks import caption as caption_cli
 from src.data.source import ImageRecord, SourceSpec, parse_captions
+from src.data.transforms import classification_transform
 from src.models.caption_transformer import CaptionTransformerConfig, CaptionTransformerDecoder
 from src.models.contracts import BaseCaptionDecoder, DummyCaptionDecoder, make_dummy_spatial_cache
 from src.training import caption_trainer
@@ -1448,15 +1450,79 @@ def test_cli_caption_evaluation_opens_test_only_with_explicit_opt_in(caption_env
     assert json.loads(out[-1])["split"] == "test" and json.loads(out[-1])["num_images"] == 2
 
 
+def test_cli_predict_captions_a_new_image_like_evaluation_does(caption_env, capsys, monkeypatch):
+    train_cli(caption_env, capsys)
+    best = caption_env.run / "best.pt"
+    run_cli(capsys, "evaluate", "--task", "caption", "--checkpoint", best, "--partition", "val", "--beam-size", "2")
+    evaluated = json.loads((caption_env.run / "captions_val_beam2.json").read_text(encoding="utf-8"))["predictions"]
+
+    image_path = caption_env.tmp / "bird.png"
+    image = Image.new("RGB", (90, 50), (200, 30, 30))  # not square, so the fit padding matters
+    image.save(image_path)
+    encoder_path = caption_env.tmp / "tiny.pt"
+    encoder_path.touch()
+    monkeypatch.setattr(caption_cli, "ENCODER_CHECKPOINT", encoder_path)
+    cached = torch.load(caption_env.cache_dir / "spatial_val_224.pt", weights_only=True)["features"]
+    calls = []
+
+    class FakeBackbone:
+        """Stands in for tiny.pt: returns the first cached val image's features."""
+
+        def __init__(self, checkpoint_path, *, device, expected_sha256):
+            calls.append((checkpoint_path, expected_sha256))
+
+        def forward_spatial_tokens(self, pixels):
+            calls.append(pixels)
+            return cached[:1].float()
+
+    monkeypatch.setattr(caption_cli, "ConvNeXtBackbone", FakeBackbone)
+    code, out, err = run_cli(capsys, "predict", "--task", "caption", "--checkpoint", best,
+                             "--image", image_path, "--beam-size", "2", "--device", "cpu")
+
+    assert code == 0, err
+    result = json.loads(out[-1])
+    assert result["caption"] == evaluated[0]["caption"] and result["decoder"] == "transformer"
+    assert result["decoding"] == {"beam_size": 2, "max_len": 36, "length_penalty": 0.7, "no_repeat_ngram": 3}
+    assert calls[0] == (encoder_path, caption_cli.ENCODER_SHA256)
+    expected = classification_transform(training=False, image_size=224, geometry="fit")(image)
+    assert torch.equal(calls[1], expected.unsqueeze(0))  # the preprocessing the caches were exported with
+
+
+def test_cli_predict_accepts_only_the_pinned_encoder(caption_env, capsys, monkeypatch):
+    train_cli(caption_env, capsys)
+    image_path = caption_env.tmp / "bird.png"
+    Image.new("RGB", (64, 64)).save(image_path)
+    encoder_path = caption_env.tmp / "encoder" / "tiny.pt"
+    monkeypatch.setattr(caption_cli, "ENCODER_CHECKPOINT", encoder_path)
+    command = ("predict", "--task", "caption", "--checkpoint", caption_env.run / "best.pt",
+               "--image", image_path, "--device", "cpu")
+
+    code, _, err = run_cli(capsys, *command)
+    assert code == 1 and "put tiny.pt and tiny.pt.sha256 in" in err
+
+    encoder_path.parent.mkdir()
+    encoder_path.write_bytes(b"another encoder")  # intact, but not the one behind the caches
+    digest = hashlib.sha256(b"another encoder").hexdigest()
+    encoder_path.with_name("tiny.pt.sha256").write_text(digest, encoding="ascii")
+    code, _, err = run_cli(capsys, *command)
+    assert code == 1 and "SHA256 integrity mismatch" in err
+
+
 def test_cli_caption_errors_are_reported_not_raised(caption_env, capsys, tmp_path):
-    bad_hash = write_config(tmp_path, lambda raw: raw["data"]["cache_sha256"].update(train="0" * 64))
+    raw = yaml.safe_load(caption_env.config.read_text(encoding="utf-8"))
+    raw["data"]["cache_sha256"]["train"] = "0" * 64
+    bad_hash = tmp_path / "bad_hash.yaml"
+    bad_hash.write_text(yaml.safe_dump(raw), encoding="utf-8")
     code, _, err = run_cli(capsys, "train", "--task", "caption", "--config", bad_hash, "--tracking", "json")
     assert code == 1 and "SHA-256" in err
 
     code, _, err = train_cli(caption_env, capsys, "--initial-checkpoint", "weights.pt")
     assert code == 1 and "--resume" in err
-    code, _, err = run_cli(capsys, "predict", "--task", "caption", "--checkpoint", "best.pt", "--image", "bird.jpg")
-    assert code == 1 and "tiny.pt" in err
+    code, _, err = run_cli(capsys, "predict", "--task", "caption", "--image", "bird.jpg")
+    assert code == 1 and "--checkpoint" in err
+    code, _, err = run_cli(capsys, "predict", "--task", "caption", "--checkpoint", "best.pt",
+                           "--image", "bird.jpg", "--output", "caption.png")
+    assert code == 1 and "--output" in err
 
     path, _, _ = saved_checkpoint(tmp_path)  # saved without run_config
     with pytest.raises(ValueError, match="no data settings"):

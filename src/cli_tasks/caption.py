@@ -1,9 +1,9 @@
 """Task 3 image captioning commands for ``python -m src.cli ... --task caption``.
 
 ``train`` reads a caption YAML config (``configs/caption_*.yaml``); ``evaluate``
-needs only a checkpoint, because training stores the data and decoding
-settings inside it. Both work on the cached frozen-encoder features, so
-neither touches image pixels.
+and ``predict`` need only a checkpoint, because training stores the data and
+decoding settings inside it. ``train`` and ``evaluate`` work on the cached
+frozen-encoder features; ``predict`` runs the same encoder on a new image.
 """
 from __future__ import annotations
 
@@ -17,10 +17,14 @@ import torch
 from src.cli_tasks import enforce_official_test_guard, register_task
 from src.data.captioning import (
     CaptionFeatureDataset,
+    CaptionVocabulary,
     build_caption_vocabulary,
     load_spatial_cache,
     load_split_captions,
 )
+from src.data.image_io import load_rgb
+from src.data.transforms import classification_transform
+from src.models.backbone import ConvNeXtBackbone
 from src.training.caption_trainer import (
     build_caption_decoder,
     evaluate_caption_loss,
@@ -30,7 +34,12 @@ from src.training.caption_trainer import (
     train_caption_decoder,
 )
 
-__all__ = ["CaptionTask"]
+__all__ = ["ENCODER_CHECKPOINT", "ENCODER_SHA256", "CaptionTask"]
+
+# The frozen ConvNeXt-Tiny that exported the feature caches. Its SHA-256 is
+# pinned because a decoder only understands features from this exact encoder.
+ENCODER_CHECKPOINT = Path("classifier/tiny.pt")
+ENCODER_SHA256 = "98731eaf05477d5b928bb78d8e8e627c5b7c094e6c60ecde8c2c7351cc00409d"
 
 
 def _device(requested: str | None) -> torch.device:
@@ -43,6 +52,38 @@ def _load_cache(run_config: dict[str, Any], partition: str) -> dict[str, Any]:
         path, split=partition, size=run_config["image_size"],
         expected_sha256=run_config["cache_sha256"][partition],
     )
+
+
+def _load_trained(args: argparse.Namespace, device: torch.device) -> tuple[Any, CaptionVocabulary, dict[str, Any]]:
+    if args.checkpoint is None:
+        raise ValueError("this caption command needs --checkpoint")
+    decoder, vocabulary, payload = load_caption_checkpoint(args.checkpoint, device=device)
+    if payload["run_config"] is None:
+        raise ValueError("checkpoint has no data settings; train it with `python -m src.cli train --task caption`")
+    return decoder, vocabulary, payload
+
+
+def _decoding_options(run_config: dict[str, Any], beam_size: int | None) -> dict[str, Any]:
+    return {
+        "beam_size": run_config["beam_size"] if beam_size is None else beam_size,
+        "max_len": run_config["max_len"],
+        "length_penalty": run_config["length_penalty"],
+        "no_repeat_ngram": run_config["no_repeat_ngram"],
+    }
+
+
+def _encode_image(path: Path, image_size: int, device: torch.device) -> torch.Tensor:
+    """Return ``[1, L, 768]`` features made the same way as the training caches."""
+    if not ENCODER_CHECKPOINT.is_file():
+        raise FileNotFoundError(
+            f"frozen encoder not found: put tiny.pt and tiny.pt.sha256 in {ENCODER_CHECKPOINT.parent}/"
+        )
+    with load_rgb({"path": path}) as image:
+        pixels = classification_transform(training=False, image_size=image_size, geometry="fit")(image)
+    backbone = ConvNeXtBackbone(ENCODER_CHECKPOINT, device=device, expected_sha256=ENCODER_SHA256)
+    with torch.no_grad():
+        features = backbone.forward_spatial_tokens(pixels.unsqueeze(0).to(device))
+    return features.half().float()  # the caches are float16, so round the same way
 
 
 def _print_epoch(row: dict[str, Any]) -> None:
@@ -100,24 +141,15 @@ class CaptionTask:
     def evaluate(self, args: argparse.Namespace) -> int:
         """Score a checkpoint on ``--partition`` and save its captions next to the references."""
         enforce_official_test_guard(args.split, getattr(args, "allow_official_test", False))
-        if args.checkpoint is None:
-            raise ValueError("caption evaluation needs --checkpoint")
         device = _device(args.device)
-        decoder, vocabulary, payload = load_caption_checkpoint(args.checkpoint, device=device)
+        decoder, vocabulary, payload = _load_trained(args, device)
         run_config = payload["run_config"]
-        if run_config is None:
-            raise ValueError("checkpoint has no data settings; train it with `python -m src.cli train --task caption`")
 
         split = args.split
         prepared_dir = Path(args.prepared_dir or run_config["prepared_dir"])
         captions = load_split_captions(prepared_dir, split)
         cache = _load_cache(run_config, split)
-        decoding = {
-            "beam_size": args.beam_size or run_config["beam_size"],
-            "max_len": run_config["max_len"],
-            "length_penalty": run_config["length_penalty"],
-            "no_repeat_ngram": run_config["no_repeat_ngram"],
-        }
+        decoding = _decoding_options(run_config, args.beam_size)
         loss = evaluate_caption_loss(
             decoder, CaptionFeatureDataset(cache, captions, vocabulary, max_len=run_config["max_len"]),
             batch_size=args.batch_size, device=device,
@@ -146,7 +178,24 @@ class CaptionTask:
         return 0
 
     def predict(self, args: argparse.Namespace) -> int:
-        raise ValueError("caption predict is not available yet: it needs the frozen tiny.pt encoder location")
+        """Caption ``--image`` with a checkpoint and the frozen encoder, and print the result as JSON."""
+        if getattr(args, "output", None) is not None:
+            raise ValueError("caption predict prints the caption and does not support --output")
+        device = _device(args.device)
+        decoder, vocabulary, payload = _load_trained(args, device)
+        run_config = payload["run_config"]
+        decoding = _decoding_options(run_config, args.beam_size)
+
+        features = _encode_image(Path(args.image), run_config["image_size"], device)
+        token_ids = decoder.generate(features, **decoding)
+        print(json.dumps({
+            "image": str(args.image),
+            "checkpoint": Path(args.checkpoint).name,
+            "decoder": payload["decoder"]["name"],
+            "decoding": decoding,
+            "caption": vocabulary.decode(token_ids[0].cpu()),
+        }, allow_nan=False))
+        return 0
 
 
 register_task("caption", CaptionTask())
