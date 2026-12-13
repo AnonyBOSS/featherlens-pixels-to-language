@@ -1,0 +1,6 @@
+# Optional benchmark dependencies for Milestone 2 external baselines.
+# Install on top of requirements.txt (CPU) or requirements-gpu.txt (CUDA):
+#   pip install -r requirements-benchmarks.txt
+#
+# Task 3 zero-shot BLIP captioning baseline (Salesforce/blip-image-captioning-base)
+transformers>=4.44,<5
