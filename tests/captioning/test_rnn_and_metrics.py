@@ -5,6 +5,7 @@ import math
 import time
 
 import pytest
+import torch
 
 from src.evaluation.caption_metrics import (
     bleu_scores,
@@ -299,3 +300,333 @@ def test_evaluate_captions_200_images_by_10_refs_runs_under_one_second():
 
     assert report["num_samples"] == 200.0
     assert elapsed < 1.0
+
+
+# --- Stage 2: CaptionLSTMDecoder, configs/caption_lstm.yaml, and trainer smoke test ---
+
+
+def _small_rnn(**overrides) -> "CaptionLSTMDecoder":
+    from src.models.caption_rnn import CaptionLSTMConfig, CaptionLSTMDecoder
+
+    torch.manual_seed(0)
+    options = dict(
+        vocab_size=40,
+        feature_dim=768,
+        d_model=32,
+        hidden_size=48,
+        attention_dim=24,
+        dropout=0.0,
+        max_len=16,
+        cell_type="lstm",
+        tie_embeddings=True,
+    )
+    options.update(overrides)
+    return CaptionLSTMDecoder(CaptionLSTMConfig(**options)).eval()
+
+
+def _rnn_feats(batch: int = 2, tokens: int = 49, dtype=torch.float16, seed: int = 2):
+    generator = torch.Generator().manual_seed(seed)
+    return torch.randn(batch, tokens, 768, generator=generator).to(dtype)
+
+
+def _rnn_tokens(batch: int = 2, length: int = 8, vocab_size: int = 40, seed: int = 1):
+    from src.data.captioning import BOS_ID
+
+    generator = torch.Generator().manual_seed(seed)
+    tokens = torch.randint(4, vocab_size, (batch, length), generator=generator)
+    tokens[:, 0] = BOS_ID
+    return tokens
+
+
+def test_lstm_config_defaults_round_trip_and_validation():
+    from src.data.captioning import MAX_CAPTION_LEN
+    from src.models.caption_rnn import CaptionLSTMConfig, CaptionLSTMDecoder
+
+    config = CaptionLSTMConfig(vocab_size=2000)
+    assert (config.feature_dim, config.d_model, config.hidden_size, config.attention_dim) == (768, 256, 512, 256)
+    assert (config.dropout, config.max_len, config.cell_type, config.tie_embeddings) == (
+        0.3,
+        MAX_CAPTION_LEN,
+        "lstm",
+        True,
+    )
+    assert CaptionLSTMConfig(**config.to_dict()) == config
+    assert CaptionLSTMConfig(vocab_size=40, cell_type="gru").cell_type == "gru"
+
+    with pytest.raises(TypeError):
+        CaptionLSTMDecoder({"vocab_size": 40})  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("overrides", "error"),
+    [
+        ({"vocab_size": 3}, ValueError),
+        ({"vocab_size": True}, ValueError),
+        ({"feature_dim": 0}, ValueError),
+        ({"d_model": True}, ValueError),
+        ({"hidden_size": -1}, ValueError),
+        ({"attention_dim": 0}, ValueError),
+        ({"max_len": 1}, ValueError),
+        ({"max_len": False}, ValueError),
+        ({"dropout": -0.1}, ValueError),
+        ({"dropout": 1.0}, ValueError),
+        ({"dropout": float("nan")}, ValueError),
+        ({"dropout": True}, ValueError),
+        ({"cell_type": "rnn"}, ValueError),
+        ({"tie_embeddings": "yes"}, TypeError),
+    ],
+)
+def test_lstm_config_rejects_invalid_hyperparameters(overrides, error):
+    from src.models.caption_rnn import CaptionLSTMConfig
+
+    options = dict(vocab_size=40)
+    options.update(overrides)
+    with pytest.raises(error):
+        CaptionLSTMConfig(**options)
+
+
+def test_lstm_yaml_config_loads_and_builds_decoder():
+    from pathlib import Path
+    from src.data.captioning import MAX_CAPTION_LEN
+    from src.models.caption_rnn import CaptionLSTMConfig, CaptionLSTMDecoder
+    from src.training.caption_trainer import (
+        CaptionTrainingConfig,
+        build_caption_decoder,
+        load_caption_run_config,
+    )
+
+    config_path = Path(__file__).resolve().parents[2] / "configs" / "caption_lstm.yaml"
+    run_cfg = load_caption_run_config(config_path)
+
+    assert run_cfg.decoder == "lstm"
+    assert run_cfg.output_dir == "outputs/cap_lstm"
+    assert (run_cfg.prepared_dir, run_cfg.image_size, run_cfg.min_freq, run_cfg.max_len) == (
+        "preparation",
+        224,
+        2,
+        MAX_CAPTION_LEN,
+    )
+    assert run_cfg.decoding_options() == {
+        "beam_size": 3,
+        "max_len": MAX_CAPTION_LEN,
+        "length_penalty": 0.7,
+        "no_repeat_ngram": 3,
+    }
+    assert run_cfg.training == CaptionTrainingConfig(learning_rate=0.0005)
+
+    decoder = build_caption_decoder(run_cfg.decoder, run_cfg.decoder_config(vocab_size=1976))
+    assert isinstance(decoder, CaptionLSTMDecoder)
+    assert decoder.config == CaptionLSTMConfig(vocab_size=1976)
+
+
+@pytest.mark.parametrize("cell_type", ["lstm", "gru"])
+def test_lstm_decoder_contract_forward_and_attention_normalization(cell_type):
+    from src.data.captioning import PAD_ID
+    from src.models.contracts import BaseCaptionDecoder
+
+    decoder = _small_rnn(cell_type=cell_type)
+    assert isinstance(decoder, BaseCaptionDecoder)
+
+    feats = _rnn_feats(dtype=torch.float16)
+    tokens = _rnn_tokens()
+    pad_mask = tokens.eq(PAD_ID)
+
+    logits, attn = decoder.forward_with_attention(feats, tokens, pad_mask)
+    assert logits.shape == (2, 8, 40)
+    assert logits.dtype == torch.float32
+    assert torch.isfinite(logits).all()
+
+    assert attn.shape == (2, 8, 49)
+    assert attn.dtype == torch.float32
+    assert torch.isfinite(attn).all()
+    assert (attn >= 0.0).all()
+    torch.testing.assert_close(attn.sum(dim=-1), torch.ones(2, 8), atol=1e-5, rtol=1e-5)
+
+    assert torch.equal(decoder(feats, tokens, pad_mask), logits)
+
+
+def test_lstm_weight_tying_and_feature_layernorm():
+    from src.data.captioning import PAD_ID
+
+    tied = _small_rnn(tie_embeddings=True)
+    assert tied.output_head.weight is tied.token_embedding.weight
+    assert tied.token_embedding.weight[PAD_ID].abs().sum() == 0
+
+    untied = _small_rnn(tie_embeddings=False)
+    assert untied.output_head.weight is not untied.token_embedding.weight
+    assert sum(p.numel() for p in untied.parameters()) == sum(p.numel() for p in tied.parameters()) + 40 * 32
+
+    # LayerNorm(768) runs before feature_projection, absorbing uniform positive scale
+    feats = _rnn_feats(dtype=torch.float32)
+    tokens = _rnn_tokens()
+    torch.testing.assert_close(tied(feats, tokens), tied(feats * 7.5, tokens), atol=1e-4, rtol=1e-4)
+
+
+def test_lstm_decoder_is_causal_and_freezes_state_on_padding():
+    from src.data.captioning import PAD_ID
+
+    decoder = _small_rnn()
+    feats = _rnn_feats()
+    tokens = _rnn_tokens(length=8)
+    changed = tokens.clone()
+    changed[:, 5:] = 7
+
+    logits_a, attn_a = decoder.forward_with_attention(feats, tokens)
+    logits_b, attn_b = decoder.forward_with_attention(feats, changed)
+    torch.testing.assert_close(logits_a[:, :5], logits_b[:, :5], atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(attn_a[:, :5], attn_b[:, :5], atol=1e-6, rtol=1e-6)
+    assert not torch.allclose(logits_a[:, 5:], logits_b[:, 5:])
+
+    # Verify pad_mask prevents state corruption on padded positions
+    padded = tokens.clone()
+    padded[0, 5:] = PAD_ID
+    logits_padded = decoder(feats, padded, padded.eq(PAD_ID))
+    alone = decoder(feats[:1], tokens[:1, :5])
+    torch.testing.assert_close(logits_padded[0, :5], alone[0], atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize(
+    ("feats", "tokens", "pad_mask", "error"),
+    [
+        ("bad", _rnn_tokens(), None, TypeError),
+        (_rnn_feats(), "bad", None, TypeError),
+        (torch.randn(2, 49, 512), _rnn_tokens(), None, ValueError),
+        (torch.randn(2, 0, 768), _rnn_tokens(), None, ValueError),
+        (_rnn_feats(batch=3), _rnn_tokens(batch=2), None, ValueError),
+        (_rnn_feats(), _rnn_tokens().float(), None, ValueError),
+        (_rnn_feats(), torch.tensor([[1, 40], [1, 4]], dtype=torch.int64), None, ValueError),
+        (_rnn_feats(), torch.tensor([[1, -1], [1, 4]], dtype=torch.int64), None, ValueError),
+        (_rnn_feats(), _rnn_tokens(), torch.zeros(2, 8), ValueError),
+    ],
+)
+def test_lstm_decoder_rejects_bad_inputs(feats, tokens, pad_mask, error):
+    decoder = _small_rnn()
+    with pytest.raises(error):
+        decoder(feats, tokens, pad_mask)
+
+
+@pytest.mark.parametrize("cell_type", ["lstm", "gru"])
+def test_lstm_decoder_receives_finite_nonzero_gradients(cell_type):
+    decoder = _small_rnn(cell_type=cell_type, dropout=0.25).train()
+    feats = _rnn_feats(dtype=torch.float32)
+    tokens = _rnn_tokens()
+
+    logits, attn = decoder.forward_with_attention(feats, tokens, tokens.eq(0))
+    loss = torch.nn.functional.cross_entropy(
+        logits[:, :-1].reshape(-1, 40), tokens[:, 1:].reshape(-1)
+    ) + 0.01 * attn.pow(2).sum()
+    loss.backward()
+
+    for name, param in decoder.named_parameters():
+        assert param.grad is not None, f"missing gradient for {name}"
+        assert torch.isfinite(param.grad).all(), f"non-finite gradient for {name}"
+        assert float(param.grad.abs().sum()) > 0.0, f"zero gradient for {name}"
+
+
+def test_lstm_generate_and_generate_with_attention():
+    from src.data.captioning import BOS_ID, EOS_ID, PAD_ID
+    from src.training.caption_trainer import beam_search
+
+    decoder = _small_rnn(dropout=0.25).train()
+    feats = _rnn_feats(batch=2, dtype=torch.float32)
+
+    greedy = decoder.generate(feats, beam_size=1)
+    expected_greedy = beam_search(decoder, feats, beam_size=1, max_len=decoder.config.max_len)
+    assert torch.equal(greedy, expected_greedy)
+    assert decoder.training is True
+
+    beam = decoder.generate(feats, beam_size=3, no_repeat_ngram=3)
+    expected_beam = beam_search(
+        decoder, feats, beam_size=3, max_len=decoder.config.max_len, no_repeat_ngram=3
+    )
+    assert torch.equal(beam, expected_beam)
+    assert (beam[:, 0] == BOS_ID).all()
+    for row in beam.tolist():
+        assert EOS_ID in row
+        eos_pos = row.index(EOS_ID)
+        assert eos_pos >= 2
+        assert all(tok == PAD_ID for tok in row[eos_pos + 1 :])
+
+    ids, attn = decoder.generate_with_attention(feats, beam_size=3, no_repeat_ngram=3)
+    assert torch.equal(ids, beam)
+    assert attn.shape == (2, ids.shape[1] - 1, 49)
+    assert attn.dtype == torch.float32
+    assert torch.isfinite(attn).all()
+    assert (attn >= 0.0).all()
+    torch.testing.assert_close(attn.sum(dim=-1), torch.ones(2, ids.shape[1] - 1), atol=1e-5, rtol=1e-5)
+    assert decoder.training is True
+
+
+def test_lstm_end_to_end_one_epoch_trainer_and_checkpoint_reload(tmp_path):
+    from src.data.captioning import (
+        SPECIAL_TOKENS,
+        CaptionFeatureDataset,
+        CaptionVocabulary,
+        SplitCaptions,
+    )
+    from src.models.caption_rnn import CaptionLSTMDecoder
+    from src.models.contracts import make_dummy_spatial_cache
+    from src.training.caption_trainer import (
+        CaptionTrainingConfig,
+        load_caption_checkpoint,
+        train_caption_decoder,
+    )
+
+    vocab = CaptionVocabulary(
+        tokens=SPECIAL_TOKENS + ("a", "red", "bird", "small", "wing"), min_freq=1
+    )
+    torch.manual_seed(11)
+    train_cache = make_dummy_spatial_cache(num_images=4, size=224, split="train")
+    val_cache = make_dummy_spatial_cache(num_images=2, size=224, split="val")
+    train_captions = SplitCaptions(
+        "train",
+        {img_id: ("a red bird", "a small red bird") for img_id in train_cache["image_ids"]},
+    )
+    val_captions = SplitCaptions(
+        "val",
+        {img_id: ("a red bird", "small wing") for img_id in val_cache["image_ids"]},
+    )
+    train_data = CaptionFeatureDataset(train_cache, train_captions, vocab, mode="pairs")
+    val_data = CaptionFeatureDataset(val_cache, val_captions, vocab, mode="pairs")
+
+    decoder = _small_rnn(vocab_size=len(vocab), dropout=0.1)
+    train_cfg = CaptionTrainingConfig(
+        epochs=1,
+        batch_size=4,
+        learning_rate=0.001,
+        warmup_epochs=0.0,
+        patience=None,
+        amp=False,
+        num_workers=0,
+        seed=42,
+    )
+
+    summary = train_caption_decoder(
+        decoder,
+        decoder_name="lstm",
+        train_data=train_data,
+        val_data=val_data,
+        vocabulary=vocab,
+        config=train_cfg,
+        run_dir=tmp_path,
+        device="cpu",
+        tracking="json",
+    )
+    assert summary["decoder"] == "lstm"
+    assert summary["epochs_completed"] == 1
+    assert summary["best_epoch"] == 1
+    assert math.isfinite(summary["best_val_loss"])
+
+    reloaded, reloaded_vocab, payload = load_caption_checkpoint(
+        tmp_path / "best.pt", expected_sha256=summary["best_sha256"]
+    )
+    assert type(reloaded) is CaptionLSTMDecoder
+    assert not reloaded.training
+    assert reloaded.config == decoder.config
+    assert reloaded_vocab == vocab
+    assert payload["decoder"] == {"name": "lstm", "config": decoder.config.to_dict()}
+
+    decoder.eval()
+    feats = _rnn_feats(batch=2)
+    tokens = _rnn_tokens(batch=2, vocab_size=len(vocab))
+    torch.testing.assert_close(reloaded(feats, tokens), decoder(feats, tokens))
