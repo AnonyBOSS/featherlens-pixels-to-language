@@ -11,8 +11,8 @@ from PIL import Image
 import torch
 import yaml
 
-# From src/cli_tasks/__init__.py (Ahmed): registers this task and checks test-split guard
-from src.cli_tasks import enforce_official_test_guard, register_task
+# From src/cli_tasks/__init__.py (Ahmed): registers this task
+from src.cli_tasks import register_task
 
 # From src/data/colorization.py: builds Lab inputs, caches, datasets, and DataLoaders
 from src.data.colorization import (
@@ -31,10 +31,9 @@ from src.data.source import load_cub_split
 # From src/models/colorization.py: the U-Net colorization model
 from src.models.colorization import ConvNeXtColorizer
 
-# From src/training/colorization_trainer.py: config, epoch runner, and training loop
+# From src/training/colorization_trainer.py: config and training loop
 from src.training.colorization_trainer import (
     ColorizationTrainConfig,
-    run_colorization_epoch,
     train_colorization,
 )
 
@@ -148,43 +147,19 @@ class ColorizationTaskHandler:
         return 0
 
     def evaluate(self, args: argparse.Namespace) -> int:
-        enforce_official_test_guard(args.split, getattr(args, "allow_official_test", False))
-        checkpoint_path = Path(args.checkpoint or "outputs/color_run/best.pt")
-        device = _resolve_device(getattr(args, "device", None))
+        from src.evaluation.colorization_metrics import run_colorization_evaluation
 
-        ckpt = torch.load(checkpoint_path, map_location=device, weights_only=True)
-        t_cfg = _train_config_from_dict(ckpt.get("config", {}))
-
-        model = ConvNeXtColorizer(load_weights=False, freeze_backbone=True, device=device)
-        model.load_state_dict(ckpt["model_state_dict"])
-        model.to(device)
-
-        prepared_dir = Path(args.prepared_dir or "preparation")
-        manifest = load_classification_manifest(prepared_dir)
-        source = load_cub_split("test" if args.split == "test" else "train")
-        ds = CubColorizationDataset(source, manifest, partition=args.split, training=False)
-        loader = make_colorization_loaders(
-            {args.split: ds},
-            batch_size=int(getattr(args, "batch_size", 32)),
-            num_workers=int(getattr(args, "num_workers", 0)),
-            pin_memory=(device.type == "cuda"),
-        )[args.split]
-
-        loss = run_colorization_epoch(model, loader, t_cfg, device=device)
-        result = {
-            "task": "colorization",
-            "split": args.split,
-            "num_samples": len(ds),
-            "loss_type": t_cfg.loss_type,
-            "masked_loss": loss,
-        }
-        if args.output_dir is not None:
-            out_dir = Path(args.output_dir)
-            out_dir.mkdir(parents=True, exist_ok=True)
-            (out_dir / f"colorization_{args.split}_metrics.json").write_text(
-                json.dumps(result, indent=2) + "\n", encoding="utf-8"
-            )
-        print(json.dumps(result, indent=2))
+        result = run_colorization_evaluation(
+            args.checkpoint or "outputs/color_run/best.pt",
+            args.prepared_dir or "preparation",
+            split=args.split,
+            batch_size=args.batch_size,
+            num_workers=args.num_workers,
+            device=args.device or "auto",
+            output_dir=args.output_dir,
+            allow_official_test=args.allow_official_test,
+        )
+        print(json.dumps(result, indent=2, allow_nan=False))
         return 0
 
     def predict(self, args: argparse.Namespace) -> int:
