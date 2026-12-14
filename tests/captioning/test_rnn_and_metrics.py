@@ -419,6 +419,60 @@ def test_lstm_yaml_config_loads_and_builds_decoder():
     assert decoder.config == CaptionLSTMConfig(vocab_size=1976)
 
 
+def test_lstm_tuned_yaml_config_loads_and_builds_decoder():
+    from pathlib import Path
+    from src.data.captioning import MAX_CAPTION_LEN
+    from src.models.caption_rnn import CaptionLSTMConfig, CaptionLSTMDecoder
+    from src.training.caption_trainer import (
+        CaptionTrainingConfig,
+        build_caption_decoder,
+        load_caption_run_config,
+    )
+
+    config_path = Path(__file__).resolve().parents[2] / "configs" / "caption_lstm_tuned.yaml"
+    run_cfg = load_caption_run_config(config_path)
+
+    assert run_cfg.decoder == "lstm"
+    assert run_cfg.output_dir == "outputs/cap_lstm_tuned"
+    assert run_cfg.max_len == MAX_CAPTION_LEN
+    assert run_cfg.prepared_dir == "preparation"
+    assert run_cfg.image_size == 224
+    assert run_cfg.min_freq == 2
+    assert run_cfg.decoding_options() == {
+        "max_len": MAX_CAPTION_LEN,
+        "beam_size": 3,
+        "length_penalty": 0.7,
+        "no_repeat_ngram": 3,
+    }
+    assert run_cfg.training == CaptionTrainingConfig(
+        learning_rate=0.0002,
+        weight_decay=0.05,
+        label_smoothing=0.05,
+        patience=6,
+    )
+    assert run_cfg.training.learning_rate == 0.0002
+    assert run_cfg.training.weight_decay == 0.05
+    assert run_cfg.training.label_smoothing == 0.05
+    assert run_cfg.training.patience == 6
+
+    decoder = build_caption_decoder(run_cfg.decoder, run_cfg.decoder_config(vocab_size=1976))
+    assert isinstance(decoder, CaptionLSTMDecoder)
+    assert decoder.config == CaptionLSTMConfig(
+        vocab_size=1976,
+        d_model=384,
+        hidden_size=512,
+        attention_dim=384,
+        dropout=0.5,
+        cell_type="lstm",
+        tie_embeddings=True,
+    )
+    assert decoder.config.cell_type == "lstm"
+    assert decoder.config.d_model == 384
+    assert decoder.config.attention_dim == 384
+    assert decoder.config.hidden_size == 512
+    assert decoder.config.dropout == 0.5
+
+
 @pytest.mark.parametrize("cell_type", ["lstm", "gru"])
 def test_lstm_decoder_contract_forward_and_attention_normalization(cell_type):
     from src.data.captioning import PAD_ID
