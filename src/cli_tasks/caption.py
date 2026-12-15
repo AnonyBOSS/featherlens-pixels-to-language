@@ -26,6 +26,7 @@ from src.data.captioning import (
 )
 from src.data.image_io import load_rgb
 from src.data.transforms import classification_transform
+from src.evaluation.caption_metrics import evaluate_captions, sentence_rouge_l
 from src.models.backbone import ConvNeXtBackbone
 from src.training.caption_trainer import (
     build_caption_decoder,
@@ -146,7 +147,11 @@ class CaptionTask:
         return 0
 
     def evaluate(self, args: argparse.Namespace) -> int:
-        """Score a checkpoint on ``--partition`` and save its captions next to the references."""
+        """Score a checkpoint on ``--partition`` with the loss, BLEU-1..4 and ROUGE-L.
+
+        Writes ``captions_{split}_beam{k}_metrics.json`` and, one row per image,
+        ``captions_{split}_beam{k}_predictions.jsonl``.
+        """
         enforce_official_test_guard(args.split, getattr(args, "allow_official_test", False))
         device = _device(args.device)
         decoder, vocabulary, payload = _load_trained(args, device)
@@ -174,14 +179,30 @@ class CaptionTask:
             "split": split,
             "num_images": len(predictions),
             "loss": loss,
+            **evaluate_captions([row["caption"] for row in predictions], [row["references"] for row in predictions]),
             "decoding": decoding,
         }
+        rows = [
+            {
+                "source_row": row["image_id"],  # cache image IDs are rows of the official source split
+                "partition": split,
+                "beam_size": decoding["beam_size"],
+                "length_penalty": decoding["length_penalty"],
+                "hypothesis": row["caption"],
+                "references": row["references"],
+                "rouge_l": sentence_rouge_l(row["caption"], row["references"])["rouge_l"],
+            }
+            for row in predictions
+        ]
         output_dir = Path(args.output_dir or checkpoint.parent)
         output_dir.mkdir(parents=True, exist_ok=True)
-        output = output_dir / f"captions_{split}_beam{decoding['beam_size']}.json"
-        output.write_text(json.dumps({**summary, "predictions": predictions}, indent=2, allow_nan=False) + "\n",
-                          encoding="utf-8")
-        print(json.dumps({**summary, "output": str(output)}, allow_nan=False))
+        prefix = f"captions_{split}_beam{decoding['beam_size']}"
+        metrics_path = output_dir / f"{prefix}_metrics.json"
+        predictions_path = output_dir / f"{prefix}_predictions.jsonl"
+        metrics_path.write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+        predictions_path.write_text("".join(json.dumps(row, allow_nan=False) + "\n" for row in rows), encoding="utf-8")
+        print(json.dumps({**summary, "metrics_path": str(metrics_path), "predictions_path": str(predictions_path)},
+                         allow_nan=False))
         return 0
 
     def predict(self, args: argparse.Namespace) -> int:

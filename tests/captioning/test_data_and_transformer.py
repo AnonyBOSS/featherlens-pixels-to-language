@@ -37,6 +37,7 @@ from src import cli, cli_tasks
 from src.cli_tasks import caption as caption_cli
 from src.data.source import ImageRecord, SourceSpec, parse_captions
 from src.data.transforms import classification_transform
+from src.evaluation.caption_metrics import evaluate_captions, sentence_rouge_l
 from src.models.caption_transformer import CaptionTransformerConfig, CaptionTransformerDecoder
 from src.models.contracts import BaseCaptionDecoder, DummyCaptionDecoder, make_dummy_spatial_cache
 from src.training import caption_trainer
@@ -1391,6 +1392,10 @@ def train_cli(env, capsys, *extra):
                    "--tracking", "json", "--device", "cpu", *extra)
 
 
+def read_jsonl(path):
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
 def test_caption_module_registers_its_task(monkeypatch):
     monkeypatch.setattr(cli_tasks, "_REGISTRY", {})
     module = importlib.reload(caption_cli)
@@ -1440,14 +1445,21 @@ def test_cli_evaluates_a_caption_checkpoint(caption_env, capsys):
     assert summary["decoding"] == {"beam_size": 2, "max_len": 36, "length_penalty": 0.7, "no_repeat_ngram": 3}
     assert summary["checkpoint_sha256"] == hashlib.sha256(best.read_bytes()).hexdigest()
 
-    saved = json.loads((output_dir / "captions_val_beam2.json").read_text(encoding="utf-8"))
-    assert [row["image_id"] for row in saved["predictions"]] == [1, 2, 3]
-    assert all(isinstance(row["caption"], str) and row["caption"] for row in saved["predictions"])
-    assert saved["predictions"][0]["references"] == ["a red bird", "a small red bird bird"]
+    metrics = json.loads((output_dir / "captions_val_beam2_metrics.json").read_text(encoding="utf-8"))
+    rows = read_jsonl(output_dir / "captions_val_beam2_predictions.jsonl")
+    assert [row["source_row"] for row in rows] == [1, 2, 3]
+    assert all(isinstance(row["hypothesis"], str) and row["hypothesis"] for row in rows)
+    assert rows[0]["references"] == ["a red bird", "a small red bird bird"]
+    assert (rows[0]["partition"], rows[0]["beam_size"], rows[0]["length_penalty"]) == ("val", 2, 0.7)
+    assert rows[0]["rouge_l"] == sentence_rouge_l(rows[0]["hypothesis"], rows[0]["references"])["rouge_l"]
+    expected = evaluate_captions([row["hypothesis"] for row in rows], [row["references"] for row in rows])
+    assert {key: metrics[key] for key in expected} == expected and {"bleu_1", "bleu_4", "rouge_l"} <= set(expected)
+    assert set(summary) - set(metrics) == {"metrics_path", "predictions_path"}
+    assert all(summary[key] == value for key, value in metrics.items())
 
     code, out, _ = run_cli(capsys, "evaluate", "--task", "caption", "--checkpoint", best, "--partition", "val")
     assert code == 0 and json.loads(out[-1])["decoding"]["beam_size"] == 3  # from the YAML
-    assert (caption_env.run / "captions_val_beam3.json").is_file()  # saved beside the checkpoint
+    assert (caption_env.run / "captions_val_beam3_metrics.json").is_file()  # saved beside the checkpoint
 
 
 def test_cli_caption_evaluation_opens_test_only_with_explicit_opt_in(caption_env, capsys):
@@ -1469,7 +1481,7 @@ def test_cli_predict_captions_a_new_image_like_evaluation_does(caption_env, caps
     train_cli(caption_env, capsys)
     best = caption_env.run / "best.pt"
     run_cli(capsys, "evaluate", "--task", "caption", "--checkpoint", best, "--partition", "val", "--beam-size", "2")
-    evaluated = json.loads((caption_env.run / "captions_val_beam2.json").read_text(encoding="utf-8"))["predictions"]
+    evaluated = read_jsonl(caption_env.run / "captions_val_beam2_predictions.jsonl")
 
     image_path = caption_env.tmp / "bird.png"
     image = Image.new("RGB", (90, 50), (200, 30, 30))  # not square, so the fit padding matters
@@ -1496,7 +1508,7 @@ def test_cli_predict_captions_a_new_image_like_evaluation_does(caption_env, caps
 
     assert code == 0, err
     result = json.loads(out[-1])
-    assert result["caption"] == evaluated[0]["caption"] and result["decoder"] == "transformer"
+    assert result["caption"] == evaluated[0]["hypothesis"] and result["decoder"] == "transformer"
     assert result["decoding"] == {"beam_size": 2, "max_len": 36, "length_penalty": 0.7, "no_repeat_ngram": 3}
     assert calls[0] == (encoder_path, caption_cli.ENCODER_SHA256)
     expected = classification_transform(training=False, image_size=224, geometry="fit")(image)
