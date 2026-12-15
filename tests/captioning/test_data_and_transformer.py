@@ -896,6 +896,21 @@ def test_checkpoint_round_trip_rebuilds_the_same_decoder(tmp_path):
     torch.testing.assert_close(loaded(feats, tokens), decoder(feats, tokens))
 
 
+def test_checkpoint_saved_before_run_settings_existed_still_loads(tmp_path):
+    path, _, decoder = saved_checkpoint(tmp_path)
+    strip_run_config(path)
+    loaded, vocabulary, payload = load_caption_checkpoint(path)
+    assert payload["run_config"] is None and loaded.config == decoder.config and vocabulary == VOCAB
+
+
+def strip_run_config(path):
+    """Rewrite a checkpoint as the first trainer version saved it, without ``run_config``."""
+    payload = torch.load(path, weights_only=True)
+    del payload["run_config"]
+    torch.save(payload, path)
+    path.with_name(path.name + ".sha256").write_text(hashlib.sha256(path.read_bytes()).hexdigest(), encoding="ascii")
+
+
 def resume_parts(decoder):
     optimizer = torch.optim.AdamW(decoder.parameters(), lr=1e-3)
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda step: 1.0 / (step + 1))
@@ -1524,8 +1539,33 @@ def test_cli_caption_errors_are_reported_not_raised(caption_env, capsys, tmp_pat
                            "--image", "bird.jpg", "--output", "caption.png")
     assert code == 1 and "--output" in err
 
-    path, _, _ = saved_checkpoint(tmp_path)  # saved without run_config
-    with pytest.raises(ValueError, match="no data settings"):
-        caption_cli.CaptionTask().evaluate(argparse.Namespace(
-            split="val", allow_official_test=False, checkpoint=path, device="cpu",
-        ))
+
+def test_cli_evaluates_a_checkpoint_without_run_settings_using_the_decoder_yaml(caption_env, capsys, monkeypatch):
+    train_cli(caption_env, capsys)
+    best = caption_env.run / "best.pt"
+    command = ("evaluate", "--task", "caption", "--checkpoint", best, "--partition", "val")
+    _, out, _ = run_cli(capsys, *command)
+    expected = json.loads(out[-1])
+
+    strip_run_config(best)
+    config_dir = caption_env.tmp / "configs"
+    config_dir.mkdir()
+    (config_dir / "caption_transformer.yaml").write_bytes(caption_env.config.read_bytes())
+    monkeypatch.setattr(caption_cli, "CONFIG_DIR", config_dir)
+    code, out, err = run_cli(capsys, *command)
+
+    assert code == 0, err
+    assert "no run settings" in err and "caption_transformer.yaml" in err
+    result = json.loads(out[-1])
+    assert result.pop("checkpoint_sha256") != expected.pop("checkpoint_sha256")
+    assert result == expected
+
+
+def test_decoder_yamls_share_the_settings_used_for_old_checkpoints():
+    """The LSTM variants differ in model and training only, so either YAML fits a checkpoint of both."""
+    configs = [load_caption_run_config(TRANSFORMER_CONFIG.parent / f"caption_{name}.yaml").to_dict()
+               for name in ("transformer", "lstm", "lstm_tuned")]
+    for config in configs:
+        for key in ("decoder", "model", "training", "output_dir"):
+            del config[key]
+    assert configs[0] == configs[1] == configs[2]

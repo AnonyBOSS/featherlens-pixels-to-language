@@ -567,6 +567,8 @@ def read_caption_checkpoint(path: str | Path, *, expected_sha256: str | None = N
         payload = torch.load(path, map_location="cpu", weights_only=True)
     except (OSError, RuntimeError, EOFError, pickle.UnpicklingError, ValueError, IndexError) as error:
         raise ValueError("Cannot read safe caption checkpoint payload") from error
+    if isinstance(payload, dict):
+        payload.setdefault("run_config", None)  # older checkpoints were saved before this field existed
     _validate_checkpoint(payload)
     return payload
 

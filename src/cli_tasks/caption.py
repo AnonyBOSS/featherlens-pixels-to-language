@@ -2,14 +2,16 @@
 
 ``train`` reads a caption YAML config (``configs/caption_*.yaml``); ``evaluate``
 and ``predict`` need only a checkpoint, because training stores the data and
-decoding settings inside it. ``train`` and ``evaluate`` work on the cached
-frozen-encoder features; ``predict`` runs the same encoder on a new image.
+decoding settings inside it. For a checkpoint without them, the settings come
+from ``configs/caption_{decoder}.yaml``. ``train`` and ``evaluate`` work on the
+cached frozen-encoder features; ``predict`` runs the same encoder on a new image.
 """
 from __future__ import annotations
 
 import argparse
 import json
 from pathlib import Path
+import sys
 from typing import Any
 
 import torch
@@ -40,6 +42,7 @@ __all__ = ["ENCODER_CHECKPOINT", "ENCODER_SHA256", "CaptionTask"]
 # pinned because a decoder only understands features from this exact encoder.
 ENCODER_CHECKPOINT = Path("classifier/tiny.pt")
 ENCODER_SHA256 = "98731eaf05477d5b928bb78d8e8e627c5b7c094e6c60ecde8c2c7351cc00409d"
+CONFIG_DIR = Path("configs")
 
 
 def _device(requested: str | None) -> torch.device:
@@ -55,11 +58,15 @@ def _load_cache(run_config: dict[str, Any], partition: str) -> dict[str, Any]:
 
 
 def _load_trained(args: argparse.Namespace, device: torch.device) -> tuple[Any, CaptionVocabulary, dict[str, Any]]:
+    """Load ``--checkpoint``; its payload always has a ``run_config`` with data and decoding settings."""
     if args.checkpoint is None:
         raise ValueError("this caption command needs --checkpoint")
     decoder, vocabulary, payload = load_caption_checkpoint(args.checkpoint, device=device)
     if payload["run_config"] is None:
-        raise ValueError("checkpoint has no data settings; train it with `python -m src.cli train --task caption`")
+        config_path = CONFIG_DIR / f"caption_{payload['decoder']['name']}.yaml"
+        print(f"checkpoint has no run settings; using data and decoding from {config_path}", file=sys.stderr)
+        run_config = load_caption_run_config(config_path).to_dict()
+        payload["run_config"] = {**run_config, "max_len": decoder.config.max_len}
     return decoder, vocabulary, payload
 
 
