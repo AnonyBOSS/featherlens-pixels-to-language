@@ -123,3 +123,84 @@ The grid vs. random search study tuned LDA shrinkage in `[0.03, 0.95]` (`8` tria
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Grid | 8 | 0.049147 | 87.9167% | 87.8934% | 12.80s |
 | Random | 8 | 0.435032 | 87.9167% | 87.8052% | 11.87s |
+
+---
+
+## 3. Task 2: Image Colorization (Pending Merge)
+
+The Task 2 model (`ConvNeXtColorizer`) pairs the frozen `tiny.pt` ConvNeXt-Tiny backbone (`encoder[1,3,5,7]` multi-scale maps `s1`–`s4` at 224×224) with a full-resolution `L` skip stem and a 5-stage bilinear + GroupNorm/GELU U-Net decoder predicting scaled CIE `Lab` chrominance `(a*, b*) / 128` in `(-1, 1)`. Metrics below remain pending merge of the `feat/m2-color-eval` branch and Drive evaluation logs:
+
+| Model | Params | Content PSNR | Full PSNR | Content MAE (0–255) | Content SSIM | Content Lab L1 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `ConvNeXtColorizer` (frozen `tiny.pt`) | — | — | — | — | — | — |
+| `Zero-Chroma (ab=0)` baseline | — | — | — | — | — | — |
+| `ECCV16` (`richzhang/colorization`) | — | — | — | — | — | — |
+| `SIGGRAPH17` (`richzhang/colorization`) | — | — | — | — | — | — |
+
+---
+
+## 4. Task 3: Image Captioning
+
+### Shared protocol, encoder cache, and vocabulary
+
+- **Frozen visual encoder:** ConvNeXt-Tiny (`classifier/tiny.pt`, SHA-256 `98731eaf05477d5b928bb78d8e8e627c5b7c094e6c60ecde8c2c7351cc00409d`) using deterministic 224×224 white-padded `fit` geometry and ImageNet normalization (`encoder[7]` tokens `[B, 49, 768]`, exported as FP16 caches; decoders apply `LayerNorm(768)` before projection).
+- **Train-only vocabulary:** `1,976` tokens (`SPECIAL_TOKENS = (<pad>, <bos>, <eos>, <unk>)`, `min_freq = 2`, `TOKENIZER_VERSION = 1`, `max_len = 36`), built strictly on the `4,794` training split (`47,940` captions).
+- **Shared training & decoding (`configs/caption_*.yaml`):** AdamW (`batch_size = 128`, `warmup_epochs = 1.0`, `grad_clip = 1.0`, CUDA FP16 AMP, `seed = 42`), `beam_size = 3`, `length_penalty = 0.7`, `no_repeat_ngram = 3`.
+
+### Decoders and validation convergence
+
+| Model | Config | Trainable params | Key architecture & regularization | Epochs (best / completed) | Best val loss | Stop reason |
+| --- | --- | ---: | --- | ---: | ---: | --- |
+| **Transformer** (`CaptionTransformerDecoder`) | `configs/caption_transformer.yaml` | `3,883,448` | 3 layers, 8 heads, `d_model=256`, `ffn=1024`, `dropout=0.25`, `max_grid=14`, tied embeddings, `lr=0.0003`, `wd=0.01`, `ls=0.10`, `patience=5` | `25 / 30` | `1.8252` | `early_stopping` |
+| **Wide LSTM (Regularized)** (`CaptionLSTMDecoder`) | `configs/caption_lstm_tuned.yaml` | `4,914,104` | `cell_type="lstm"`, `d_model=384`, `hidden_size=512`, `attention_dim=384`, `dropout=0.50`, tied embeddings, `lr=0.0002`, `wd=0.05`, `ls=0.05`, `patience=6` | `19 / 25` | `1.9317` | `early_stopping` |
+| **Zero-Shot BLIP** | `Salesforce/blip-image-captioning-base` | External | Zero-shot pretrained ViT + text decoder (`num_beams=3`, `max_new_tokens=36`) | — | — | — |
+
+### Beam search (`k=3`, `length_penalty=0.7`) across `val` (`1,200`) and official `test` (`5,794`)
+
+| Split | Images | Model | BLEU-1 | BLEU-2 | BLEU-3 | BLEU-4 | ROUGE-L | BP | Avg len | Unique % | Vocab used |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Validation | 1,200 | Transformer (`k=3`) | 0.9247 | 0.8393 | 0.7531 | 0.6737 | 0.7523 | 1.0000 | 12.03 | — | — |
+| Validation | 1,200 | Wide LSTM (Reg, `k=3`) | 0.9261 | 0.8494 | 0.7687 | 0.6919 | 0.7615 | 1.0000 | 12.04 | 10.17% | 49 |
+| Official test | 5,794 | Transformer (`k=3`) | 0.9247 | 0.8402 | 0.7560 | 0.6775 | 0.7526 | 1.0000 | 12.02 | 2.74% | 52 |
+| Official test | 5,794 | Wide LSTM (Reg, `k=3`) | 0.9207 | 0.8400 | 0.7581 | 0.6801 | 0.7539 | 1.0000 | 12.03 | 3.31% | 60 |
+| Official test | 5,794 | Zero-Shot BLIP (`k=3`) | 0.4315 | 0.2542 | 0.1488 | 0.0749 | 0.3295 | 0.7156 | 8.10 | 25.11% | 324 |
+
+### Greedy (`k=1`, `no_repeat_ngram=3`) comparison
+
+| Split | Images | Model | BLEU-1 | BLEU-4 | ROUGE-L | Avg len | Unique % |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| Validation | 1,200 | Transformer (`k=1`) | 0.8978 | 0.5430 | 0.6412 | 13.27 | — |
+| Validation | 1,200 | Wide LSTM (Reg, `k=1`) | 0.9170 | 0.5902 | 0.6786 | 12.90 | 37.00% |
+| Official test | 5,794 | Transformer (`k=1`) | 0.9047 | 0.5438 | 0.6398 | 13.31 | 25.13% |
+| Official test | 5,794 | Wide LSTM (Reg, `k=1`) | 0.9200 | 0.5913 | 0.6764 | 12.85 | 21.16% |
+
+- **Integrity & metric cross-check:** All `5,794` official test predictions align in identical `source_row` order across Transformer, Wide LSTM, and BLIP with **`0` `<unk>` tokens** emitted by any model. Cross-checking our pure-Python `evaluate_captions` (`BLEU-1..4`) against `nltk.translate.bleu_score.corpus_bleu` yields **`0.0` discrepancy** on both learned decoders.
+
+### Task 3 CLI commands and Google Drive artifacts
+
+```powershell
+# Train from cached 224px spatial features
+python -m src.cli train --task caption --config configs/caption_transformer.yaml --prepared-dir preparation --run-dir outputs/cap_transf --device cuda
+python -m src.cli train --task caption --config configs/caption_lstm_tuned.yaml --prepared-dir preparation --run-dir outputs/cap_lstm_tuned --device cuda
+
+# Evaluate (requires spatial_{split}_224.pt + best.pt.sha256) and run zero-shot BLIP benchmark
+python -m src.cli evaluate --task caption --checkpoint outputs/cap_lstm_tuned/best.pt --prepared-dir preparation --partition test --allow-official-test --beam-size 3 --device cuda
+python -m src.evaluation.caption_benchmark --prepared-dir preparation --partition test --allow-official-test --batch-size 32 --num-beams 3 --device cuda --output-dir outputs/cap_lstm_tuned/blip_test
+
+# Single-image captioning (requires classifier/tiny.pt + classifier/tiny.pt.sha256)
+python -m src.cli predict --task caption --checkpoint outputs/cap_lstm_tuned/best.pt --image path/to/bird.jpg --beam-size 3 --device cpu
+```
+
+Note on older LSTM checkpoints (`run_config: None` prior to PR #26): `python -m src.cli evaluate` / `predict` reconstructs the exact tuned architecture from `payload["decoder"]["config"]` stored in `best.pt` while loading shared `data` and `decoding` defaults from `configs/caption_lstm.yaml`.
+
+| Artifact | Purpose | Verified SHA-256 |
+| --- | --- | --- |
+| `selected_caption_lstm_224.zip` | Archived Wide LSTM (Reg) + BLIP test + plots | `ae006077eca0420c0a81f3a89f36deb40acd26ea651b62e1fc2a912431a90aca` |
+| `selected_caption_transformer_224.zip` | Archived Transformer checkpoint + val/test evals | `d378af19fae98e3d09945ee2504af2c4c691f267cc82ff0d6f61f2406df67bd5` |
+| `lstm/best.pt` | Wide LSTM (Reg) selected checkpoint (ep 19) | `9ba0870a1274666956025ebf8301dfb26faa7c1576beb3e8451569915961115d` |
+| `transformer/best.pt` | Transformer selected checkpoint (ep 25) | `8eabeec73f801c1fc0edda77b7dee29a077b785d4ff1d3d63d415316a9f5d863` |
+| `vocab.json` | Shared 1,976-token train-only vocabulary | `b1b29e739dd97ec20053cc4a081dbf3d465677c43cfd60a339c2f1027f30bf84` |
+| `classifier/tiny.pt` | Frozen ConvNeXt-Tiny backbone for `predict` | `98731eaf05477d5b928bb78d8e8e627c5b7c094e6c60ecde8c2c7351cc00409d` |
+| `outputs/cache/spatial_train_224.pt` | Cached FP16 `[4794, 49, 768]` train tokens | `4b827a2c59c9926ffb103f6cd0d4b85e356ec26158a574fc7f730e5b1aa90592` |
+| `outputs/cache/spatial_val_224.pt` | Cached FP16 `[1200, 49, 768]` val tokens | `c74b0483bda3c6c4f0e381cf5eb296718fec3b766be6df0a035ea0c536844c36` |
+| `outputs/cache/spatial_test_224.pt` | Cached FP16 `[5794, 49, 768]` test tokens | `4627ef49ec3b163a2ee8ae5ad88700d8c96c08a9bb16ffc15033fc96989ec2c6` |
