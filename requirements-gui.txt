@@ -1,0 +1,4 @@
+# Optional GUI dependencies. Install on top of requirements.txt (CPU) or requirements-gpu.txt (CUDA):
+#   pip install -r requirements-gui.txt
+# Tested with gradio 5.50.0.
+gradio>=5.0,<6
