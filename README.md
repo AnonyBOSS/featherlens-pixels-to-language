@@ -7,6 +7,7 @@ PyTorch project on **CUB-200-2011** exploring fine-grained bird classification f
 | Model | Val Top-1 | Test Top-1 | Macro F1 (Test) | Reference |
 | --- | ---: | ---: | ---: | --- |
 | ConvNeXt-Tiny + ConvNeXt-V2 Base ensemble (50/50 prob. avg) | 90.92% | 90.30% | 90.12% | [`docs/models.md`](docs/models.md#1-convnext-ensemble-9030-test-top-1) |
+| ConvNeXt-Tiny alone (`tiny.pt`, shared encoder for Tasks 2 and 3) | — | 88.89% | 88.79% | M1 report (frozen M1 component) |
 | iNaturalist2021 ResNet-50 (320px LDA head refit) | 87.92% | 87.54% | 87.62% | [`docs/models.md`](docs/models.md#2-inaturalist-resnet-50-8754-test-top-1) |
 | Scratch CNN (M2 Regularized, `2,875,368` params) | 64.08% | 62.96% | 62.82% | [`docs/models.md`](docs/models.md#scratch-cnn-6296-test-top-1) · [`progress`](docs/classification_training_progress.md) |
 
@@ -45,7 +46,8 @@ python -m venv .venv
 # CPU environment
 pip install -r requirements.txt
 
-# GPU environment (install matching CUDA PyTorch/torchvision first from pytorch.org)
+# GPU environment (install matching CUDA PyTorch/torchvision first from pytorch.org).
+# The reported GPU runs used torch 2.11.0+cu128; CI and the CPU pin use torch 2.14.1. Both run the same code.
 pip install torch==2.11.0 torchvision==0.26.0 --index-url https://download.pytorch.org/whl/cu128
 pip install -r requirements-gpu.txt
 ```
@@ -63,13 +65,14 @@ python -m src.resnet50.train --config configs/resnet50/inaturalist.yaml --train
 python -m src.resnet50.evaluate --checkpoint path/to/model.pt --device cpu
 
 # Task 3 captioning (requires spatial_{split}_224.pt caches in outputs/cache/; predict requires classifier/tiny.pt + .sha256)
+python -m src.models.backbone --checkpoint classifier/tiny.pt --splits train val test --output-dir outputs/cache  # or download the caches from Drive
 python -m src.cli train --task caption --config configs/caption_lstm_tuned.yaml --prepared-dir preparation --run-dir outputs/cap_lstm_tuned --device cuda
 python -m src.cli evaluate --task caption --checkpoint outputs/cap_lstm_tuned/best.pt --prepared-dir preparation --partition test --allow-official-test --beam-size 3 --device cuda
 python -m src.cli predict --task caption --checkpoint outputs/cap_lstm_tuned/best.pt --image path/to/bird.jpg --beam-size 3 --device cpu
 python -m src.evaluation.caption_benchmark --prepared-dir preparation --partition test --allow-official-test --batch-size 32 --num-beams 3 --device cuda --output-dir outputs/cap_lstm_tuned/blip_test
 
-# Task 2 colorization (cache export once, then train / evaluate / predict; needs classifier/tiny.pt)
-python -m src.models.backbone --checkpoint classifier/tiny.pt --splits train val test --output-dir outputs/cache
+# Task 2 colorization (needs classifier/tiny.pt; the first train run builds outputs/cache/color_{train,val}_224.pt
+# with a .sha256 sidecar and checks them against the manifest on every later run)
 python -m src.cli train --task colorization --config configs/colorization.yaml --prepared-dir preparation --run-dir outputs/color_run --device cuda
 python -m src.cli evaluate --task colorization --checkpoint outputs/color_run/best.pt --prepared-dir preparation --partition test --allow-official-test --output-dir outputs/color_eval --device cuda
 python -m src.cli predict --task colorization --checkpoint outputs/color_run/best.pt --image path/to/bird.jpg --output outputs/colorized.png --device cpu
