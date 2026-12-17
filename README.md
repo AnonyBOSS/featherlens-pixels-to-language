@@ -18,9 +18,9 @@ For the Scratch CNN (same `2,875,368`-parameter `ScratchClassifier`), the M1 bas
 | Model | Params (trainable) | Content PSNR ↑ | Content SSIM ↑ | Content MAE (0–255) ↓ | Lab L1 ↓ | Reference |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
 | `ConvNeXtColorizer` (frozen `tiny.pt` + High-Res `L` skip, L1, epoch 15) | 36,763,266 (8,944,674) | 24.54 dB | 0.9341 | 11.55 | 0.0668 | [`docs/models.md`](docs/models.md#3-task-2-image-colorization) |
-| Zero-Chroma baseline (`ab = 0`, i.e. the grayscale input) | 0 | run the command below | | | | [`docs/models.md`](docs/models.md#3-task-2-image-colorization) |
+| Zero-Chroma baseline (`ab = 0`, i.e. the grayscale input) | 0 | 22.80 dB | 0.9256 | 14.94 | 0.0884 | [`docs/models.md`](docs/models.md#3-task-2-image-colorization) |
 
-The ConvNeXtColorizer row is the checkpoint selected on validation and scored once on the official test split (reported with PR #25). The Zero-Chroma row is the benchmark floor: it reproduces lightness exactly, so a useful colorizer must beat it on the same rows with the same metrics:
+The ConvNeXtColorizer row is the checkpoint selected on validation and scored once on the official test split (reported with PR #25). The Zero-Chroma row is the benchmark floor: it reproduces lightness exactly, so a useful colorizer must beat it on the same rows with the same metrics. The colorizer does on all four: +1.74 dB PSNR, +0.0085 SSIM, 3.39 lower MAE and 0.0216 lower Lab L1. To reproduce the baseline row:
 
 ```powershell
 python -m src.evaluation.colorization_metrics --baseline zero-chroma --prepared-dir preparation --split test --allow-official-test --device cpu --output-dir outputs/color_bench --no-save-images

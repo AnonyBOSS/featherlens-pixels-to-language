@@ -155,11 +155,11 @@ The frozen L1 checkpoint from epoch 15 was selected on validation (`1,200` image
 | Model | Params (trainable) | Content PSNR ↑ | Content MAE (0–255) ↓ | Content SSIM ↑ | Content Lab L1 ↓ |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | `ConvNeXtColorizer` (frozen `tiny.pt`, L1, epoch 15) | 36,763,266 (8,944,674) | 24.54 dB | 11.55 | 0.9341 | 0.0668 |
-| `Zero-Chroma (ab=0)` baseline | 0 | to be measured | | | |
+| `Zero-Chroma (ab=0)` baseline | 0 | 22.80 dB | 14.94 | 0.9256 | 0.0884 |
 
 **Why these metrics.** PSNR and MAE measure per-pixel color error in RGB (higher PSNR and lower MAE are better), SSIM measures whether local structure and contrast survive the round trip through `Lab`, and Lab L1 is the error on the two chroma channels the model actually predicts.
 
-**Benchmark.** The zero-chroma baseline returns the grayscale input unchanged (`ab = 0`), so it already gets lightness exactly right; the gap between it and the model is the color the model adds. It is scored with exactly the same rows, padding mask and metric code as the trained checkpoint:
+**Benchmark.** The zero-chroma baseline returns the grayscale input unchanged (`ab = 0`), so it already gets lightness exactly right; the gap between it and the model is the color the model adds. It is scored with exactly the same rows, padding mask and metric code as the trained checkpoint. On the official test split the colorizer beats it on every metric (+1.74 dB PSNR, 3.39 lower MAE, +0.0085 SSIM, 0.0216 lower Lab L1). Reproduce the baseline row with:
 
 ```powershell
 python -m src.evaluation.colorization_metrics --baseline zero-chroma --prepared-dir preparation --split test --allow-official-test --device cpu --output-dir outputs/color_bench --no-save-images
