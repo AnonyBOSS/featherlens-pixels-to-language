@@ -118,11 +118,102 @@ class RandomAugmentMix:
         return image
 
 
+def _validate_image_size_and_normalization(
+    image_size: int,
+    normalization: tuple[Sequence[float], Sequence[float]] | None,
+) -> tuple[tuple[float, ...], tuple[float, ...]] | None:
+    if isinstance(image_size, bool) or not isinstance(image_size, int) or image_size <= 0:
+        raise ValueError('image_size must be a positive integer')
+    if normalization is None:
+        return None
+    try:
+        mean, std = normalization
+        if len(mean) != 3 or len(std) != 3:
+            raise ValueError
+        for value in (*mean, *std):
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                raise ValueError
+        if any(value <= 0 for value in std):
+            raise ValueError
+    except (TypeError, ValueError) as error:
+        raise ValueError('normalization must be None or (three finite means, three positive stds)') from error
+    return (tuple(float(v) for v in mean), tuple(float(v) for v in std))
+
+
+class HybridBirdTrainTransform:
+    """Two-phase Scratch CNN training transform with toggleable ``strong`` cooldown mode."""
+
+    def __init__(
+        self,
+        image_size: int = 224,
+        normalization: tuple[Sequence[float], Sequence[float]] | None = IMAGENET_NORMALIZATION,
+        strong: bool = True,
+    ) -> None:
+        if not isinstance(strong, bool):
+            raise ValueError("strong must be bool")
+        norm = _validate_image_size_and_normalization(image_size, normalization)
+        self.image_size = image_size
+        self.normalization = norm
+        self.strong = strong
+
+        self._rrc = T.RandomResizedCrop(
+            image_size,
+            scale=(0.55, 1.0),
+            ratio=(0.8, 1.25),
+            interpolation=InterpolationMode.BILINEAR,
+        )
+        self._fit_affine_strong = T.Compose([
+            _FitAndPad(image_size),
+            T.RandomAffine(
+                degrees=15,
+                translate=(0.10, 0.10),
+                scale=(0.82, 1.25),
+                shear=8,
+                interpolation=InterpolationMode.BILINEAR,
+                fill=(255, 255, 255),
+            ),
+        ])
+        self._fit_affine_cooldown = T.Compose([
+            _FitAndPad(image_size),
+            T.RandomAffine(
+                degrees=8,
+                translate=(0.05, 0.05),
+                scale=(0.92, 1.08),
+                interpolation=InterpolationMode.BILINEAR,
+                fill=(255, 255, 255),
+            ),
+        ])
+        self._hflip = T.RandomHorizontalFlip(p=0.5)
+        self._color_jitter = T.ColorJitter(brightness=0.18, contrast=0.18, saturation=0.10, hue=0.0)
+        self._erasing = T.RandomErasing(p=0.25, scale=(0.02, 0.15), value="random")
+
+        tensor_steps: list[object] = [T.PILToTensor(), T.ConvertImageDtype(torch.float32)]
+        if norm is not None:
+            tensor_steps.append(T.Normalize(norm[0], norm[1]))
+        self._to_tensor = T.Compose(tensor_steps)
+
+    def __call__(self, image: Image.Image) -> torch.Tensor:
+        if self.strong:
+            if float(torch.rand(1).item()) < 0.5:
+                image = self._rrc(image)
+            else:
+                image = self._fit_affine_strong(image)
+            image = self._hflip(image)
+            if float(torch.rand(1).item()) < 0.7:
+                image = self._color_jitter(image)
+            tensor = self._to_tensor(image)
+            return self._erasing(tensor)
+        image = self._fit_affine_cooldown(image)
+        image = self._hflip(image)
+        return self._to_tensor(image)
+
+
 def classification_transform(
     *, training: bool, image_size: int = 224, geometry: Literal["fit", "crop"] = "fit",
     normalization: tuple[Sequence[float], Sequence[float]] | None = IMAGENET_NORMALIZATION,
     strong_augment: bool = False,
-) -> T.Compose:
+    augment_mode: Literal["default", "hybrid_bird"] = "default",
+) -> T.Compose | HybridBirdTrainTransform:
     """Build train or deterministic evaluation preprocessing.
 
     EXIF-corrected RGB input comes from load_rgb. The default geometry='fit'
@@ -138,22 +229,13 @@ def classification_transform(
         raise ValueError('training must be bool')
     if not isinstance(strong_augment, bool):
         raise ValueError('strong_augment must be bool')
-    if isinstance(image_size, bool) or not isinstance(image_size, int) or image_size <= 0:
-        raise ValueError('image_size must be a positive integer')
-    if normalization is not None:
-        try:
-            mean, std = normalization
-            if len(mean) != 3 or len(std) != 3:
-                raise ValueError
-            for value in (*mean, *std):
-                if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-                    raise ValueError
-            if any(value <= 0 for value in std):
-                raise ValueError
-        except (TypeError, ValueError) as error:
-            raise ValueError('normalization must be None or (three finite means, three positive stds)') from error
+    if augment_mode not in ('default', 'hybrid_bird'):
+        raise ValueError("augment_mode must be 'default' or 'hybrid_bird'")
+    norm = _validate_image_size_and_normalization(image_size, normalization)
     if geometry not in ('fit', 'crop'):
         raise ValueError("geometry must be 'fit' or 'crop'")
+    if training and augment_mode == 'hybrid_bird':
+        return HybridBirdTrainTransform(image_size=image_size, normalization=norm, strong=True)
     if geometry == 'fit':
         operations: list[object] = [_FitAndPad(image_size)]
     else:
@@ -209,8 +291,8 @@ def classification_transform(
     if training and strong_augment:
         # Radial optical lens distortion:
         operations.append(RandomRadialDistortion(p=0.35, distortion_scale=(-0.15, 0.15), fill=1.0))
-    if normalization is not None:
-        operations.append(T.Normalize(tuple(mean), tuple(std)))
+    if norm is not None:
+        operations.append(T.Normalize(norm[0], norm[1]))
     if training and strong_augment:
         # Cutout / erasing:
         operations.append(T.RandomErasing(p=0.20, scale=(0.02, 0.12), value=0.0))

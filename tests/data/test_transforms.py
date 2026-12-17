@@ -92,3 +92,29 @@ def test_geometry_is_explicit_and_rejects_unknown_profile():
     with pytest.raises(ValueError): factory(training=False,geometry='unknown')
     crop=factory(training=False,geometry='crop',normalization=None)
     assert crop(Image.new('RGB',(500,300))).shape==(3,224,224)
+
+
+def test_hybrid_bird_transform_strong_and_cooldown_shapes_and_eval_invariance():
+    import torch
+    from src.data.transforms import HybridBirdTrainTransform
+
+    image = Image.new('RGB', (160, 120), (180, 90, 40))
+    transform = factory(training=True, image_size=64, augment_mode='hybrid_bird')
+    assert isinstance(transform, HybridBirdTrainTransform)
+    assert transform.strong is True
+
+    strong_out = transform(image)
+    assert strong_out.shape == (3, 64, 64) and strong_out.dtype == torch.float32
+    assert torch.isfinite(strong_out).all()
+
+    transform.strong = False
+    cooldown_out = transform(image)
+    assert cooldown_out.shape == (3, 64, 64) and cooldown_out.dtype == torch.float32
+    assert torch.isfinite(cooldown_out).all()
+
+    assert torch.equal(
+        factory(training=False, image_size=64)(image),
+        factory(training=False, image_size=64, augment_mode='hybrid_bird')(image),
+    )
+    with pytest.raises(ValueError):
+        factory(training=True, augment_mode='unknown')

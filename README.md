@@ -8,9 +8,25 @@ PyTorch project on **CUB-200-2011** exploring fine-grained bird classification f
 | --- | ---: | ---: | ---: | --- |
 | ConvNeXt-Tiny + ConvNeXt-V2 Base ensemble (50/50 prob. avg) | 90.92% | 90.30% | 90.12% | [`docs/models.md`](docs/models.md#1-convnext-ensemble-9030-test-top-1) |
 | iNaturalist2021 ResNet-50 (320px LDA head refit) | 87.92% | 87.54% | 87.62% | [`docs/models.md`](docs/models.md#2-inaturalist-resnet-50-8754-test-top-1) |
-| Scratch CNN baseline & tuning | — | — | — | [`docs/classification_training_progress.md`](docs/classification_training_progress.md) |
+| Scratch CNN (M2 Regularized, `2,875,368` params) | 64.08% | 62.96% | 62.82% | [`docs/models.md`](docs/models.md#scratch-cnn-6296-test-top-1) · [`progress`](docs/classification_training_progress.md) |
 
 Ensemble validation/test metrics are full-split measurements (`1,200` / `5,794`). A separate validation-only horizontal-flip TTA check reached `91.00%`; `94%` was not reached.
+For the Scratch CNN (same `2,875,368`-parameter `ScratchClassifier`), the M1 baseline scored `50.67%` val / `47.15%` test / `46.88%` Macro-F1; M2 regularization (`configs/cls.yaml`) improved validation Top-1 by `+13.42 pp` and official test Top-1 by `+15.81 pp` (`+15.94 pp` Macro-F1).
+
+## Colorization Results (Pending Merge)
+
+| Model | Params | Content PSNR | Content SSIM | Content MAE (0–255) | Reference |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `ConvNeXtColorizer` (frozen `tiny.pt` + High-Res `L` skip) | — | — | — | — | [`docs/models.md`](docs/models.md#3-task-2-image-colorization-pending-merge) |
+| `Zero-Chroma (ab=0)` / `ECCV16` / `SIGGRAPH17` baselines | — | — | — | — | [`docs/models.md`](docs/models.md#3-task-2-image-colorization-pending-merge) |
+
+## Captioning Results (Official Test, 5,794 Images, `k=3`)
+
+| Model | Params | BLEU-1 | BLEU-4 | ROUGE-L | Unique % | Reference |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Wide LSTM (Regularized, `configs/caption_lstm_tuned.yaml`) | 4,914,104 | 0.9207 | 0.6801 | 0.7539 | 3.31% | [`docs/models.md`](docs/models.md#4-task-3-image-captioning) |
+| Transformer (`configs/caption_transformer.yaml`) | 3,883,448 | 0.9247 | 0.6775 | 0.7526 | 2.74% | [`docs/models.md`](docs/models.md#4-task-3-image-captioning) |
+| Zero-Shot BLIP (`Salesforce/blip-image-captioning-base`) | External | 0.4315 | 0.0749 | 0.3295 | 25.11% | [`docs/models.md`](docs/models.md#4-task-3-image-captioning) |
 
 ## Setup
 
@@ -40,12 +56,22 @@ python -m src.cli evaluate --bundle classifier/bundle.json --prepared-dir prepar
 python -m src.resnet50.train --config configs/resnet50/inaturalist.yaml --train
 python -m src.resnet50.evaluate --checkpoint path/to/model.pt --device cpu
 
+# Task 3 captioning (requires spatial_{split}_224.pt caches in outputs/cache/; predict requires classifier/tiny.pt + .sha256)
+python -m src.cli train --task caption --config configs/caption_lstm_tuned.yaml --prepared-dir preparation --run-dir outputs/cap_lstm_tuned --device cuda
+python -m src.cli evaluate --task caption --checkpoint outputs/cap_lstm_tuned/best.pt --prepared-dir preparation --partition test --allow-official-test --beam-size 3 --device cuda
+python -m src.cli predict --task caption --checkpoint outputs/cap_lstm_tuned/best.pt --image path/to/bird.jpg --beam-size 3 --device cpu
+python -m src.evaluation.caption_benchmark --prepared-dir preparation --partition test --allow-official-test --batch-size 32 --num-beams 3 --device cuda --output-dir outputs/cap_lstm_tuned/blip_test
+
 # Exploratory data analysis
 python -m src.eda.explore --full-training --split train
 
 # Run test suite (set FEATHERLENS_PREPARED_DIR=preparation to include real-data check if cached)
 python -m pytest -q
 ```
+
+Drive prerequisites for Task 3 CLI reproduction:
+- `classifier/tiny.pt` and `classifier/tiny.pt.sha256` (`SHA-256: 98731eaf05477d5b928bb78d8e8e627c5b7c094e6c60ecde8c2c7351cc00409d`) for single-image `python -m src.cli predict --task caption`.
+- `outputs/cache/spatial_{train,val,test}_224.pt` (and `.sha256` sidecars / verified YAML digests) for `train --task caption` and `evaluate --task caption`.
 
 For scratch-CNN training, hyperparameter tuning, and `--checkpoint` CLI commands, see [`docs/classification_training_progress.md`](docs/classification_training_progress.md#integrated-cli-2026-11-03).
 
@@ -54,38 +80,40 @@ For scratch-CNN training, hyperparameter tuning, and `--checkpoint` CLI commands
 ```text
 featherlens/
 ├── bin/                   # Scratch-CNN convenience wrappers (train, tune, test)
-├── configs/               # YAML / JSON configs (cls.yaml, pretrained_acceptance.json, resnet50/*.yaml)
+├── configs/               # YAML / JSON configs (cls.yaml, pretrained_acceptance.json, resnet50/*.yaml, caption_*.yaml)
 ├── docs/                  # Consolidated guides (data.md, eda.md, models.md, classification_training_progress.md)
-├── notebooks/             # train_convnext.ipynb (Colab / Kaggle GPU training)
-├── outputs/               # Ignored artifacts and local deliverables
+├── notebooks/             # train_convnext.ipynb, train_caption_rnn.ipynb (Colab / Kaggle GPU training)
+├── outputs/               # Ignored artifacts and local deliverables (spatial caches, checkpoints, plots)
 ├── preparation/           # Fixed 4,794 / 1,200 / 5,794 CUB classification split manifest
 ├── src/
-│   ├── data/              # Hugging Face loaders, EXIF/RGB image I/O, integrity audit, split builder, transforms
+│   ├── cli_tasks/         # Modular CLI task handlers (caption.py)
+│   ├── data/              # Hugging Face loaders, EXIF/RGB image I/O, integrity audit, split builder, captioning, transforms
 │   ├── eda/               # Exploratory data analysis and figure generation
-│   ├── models/            # Pretrained encoder adapters and scratch CNN architecture
+│   ├── models/            # Pretrained encoder adapters, scratch CNN, contracts, backbone, Transformer & LSTM caption decoders
 │   ├── resnet50/          # Self-contained iNaturalist ResNet-50 train, head refit, search, eval, and Grad-CAM
-│   ├── training/          # Pretrained trainer, checkpoints/weight verification, experiment runner, scratch trainer/tuning
-│   ├── evaluation/        # Ensemble inference, metrics, and Grad-CAM
-│   ├── visualization/     # Scratch CNN training plots and Grad-CAM helpers
+│   ├── training/          # Pretrained, scratch, and caption trainers, checkpoint verification, and tuning
+│   ├── evaluation/        # Ensemble inference, classification/caption metrics, BLIP benchmark, and Grad-CAM
+│   ├── visualization/     # Training plots, Grad-CAM, and caption plots
 │   └── cli.py             # Shared CLI entry point
 ├── tests/                 # Pytest suite mirroring src/
 ├── requirements.txt       # Pinned CPU dependencies
-└── requirements-gpu.txt   # Non-torch dependencies for CUDA environments
+├── requirements-gpu.txt   # Non-torch dependencies for CUDA environments
+└── requirements-benchmarks.txt  # Optional zero-shot benchmark dependencies (transformers)
 ```
 
 ## Target Architecture
 
 ```mermaid
 flowchart TD
-    A["CUB images"] --> B["CNN encoder"]
+    A["CUB images"] --> B["CNN encoder (tiny.pt)"]
     B --> C["Classification head"]
-    B --> D["Colorization decoder (planned)"]
-    B --> E["Caption decoder (planned)"]
+    B --> D["Colorization U-Net decoder (pending merge)"]
+    B --> E["Caption decoders (Transformer & LSTM+Bahdanau)"]
 ```
 
 ## Documentation
 
 - [`docs/data.md`](docs/data.md) — Pinned Hugging Face sources, image normalization, integrity audit, and fixed split rules
 - [`docs/eda.md`](docs/eda.md) — Class distribution, geometry, color, and caption statistics across `5,994` training images
-- [`docs/models.md`](docs/models.md) — ConvNeXt ensemble, iNaturalist ResNet-50 workflow, results, and encoder feature reuse
+- [`docs/models.md`](docs/models.md) — ConvNeXt ensemble, iNaturalist ResNet-50, Task 2 colorization status, Task 3 captioning results, and artifacts
 - [`docs/classification_training_progress.md`](docs/classification_training_progress.md) — Scratch CNN baseline, tuning log, and CLI reference
