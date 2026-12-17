@@ -146,16 +146,26 @@ The grid vs. random search study tuned LDA shrinkage in `[0.03, 0.95]` (`8` tria
 
 ---
 
-## 3. Task 2: Image Colorization (Pending Merge)
+## 3. Task 2: Image Colorization
 
-The Task 2 model (`ConvNeXtColorizer`) pairs the frozen `tiny.pt` ConvNeXt-Tiny backbone (`encoder[1,3,5,7]` multi-scale maps `s1`–`s4` at 224×224) with a full-resolution `L` skip stem and a 5-stage bilinear + GroupNorm/GELU U-Net decoder predicting scaled CIE `Lab` chrominance `(a*, b*) / 128` in `(-1, 1)`. Metrics below remain pending merge of the `feat/m2-color-eval` branch and Drive evaluation logs:
+The Task 2 model (`ConvNeXtColorizer`) pairs the frozen `tiny.pt` ConvNeXt-Tiny backbone (`encoder[1,3,5,7]` multi-scale maps `s1`–`s4` at 224×224) with a full-resolution `L` skip stem and a 5-stage bilinear + GroupNorm/GELU U-Net decoder predicting scaled CIE `Lab` chrominance `(a*, b*) / 128` in `(-1, 1)`. It has `36,763,266` parameters, of which `8,944,674` are trained (the encoder stays frozen).
 
-| Model | Params | Content PSNR | Full PSNR | Content MAE (0–255) | Content SSIM | Content Lab L1 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `ConvNeXtColorizer` (frozen `tiny.pt`) | — | — | — | — | — | — |
-| `Zero-Chroma (ab=0)` baseline | — | — | — | — | — | — |
-| `ECCV16` (`richzhang/colorization`) | — | — | — | — | — | — |
-| `SIGGRAPH17` (`richzhang/colorization`) | — | — | — | — | — | — |
+The frozen L1 checkpoint from epoch 15 was selected on validation (`1,200` images) and scored once on the official test split (`5,794` images). Scores cover the photo area only, excluding the white padding added by `fit` geometry:
+
+| Model | Params (trainable) | Content PSNR ↑ | Content MAE (0–255) ↓ | Content SSIM ↑ | Content Lab L1 ↓ |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `ConvNeXtColorizer` (frozen `tiny.pt`, L1, epoch 15) | 36,763,266 (8,944,674) | 24.54 dB | 11.55 | 0.9341 | 0.0668 |
+| `Zero-Chroma (ab=0)` baseline | 0 | to be measured | | | |
+
+**Why these metrics.** PSNR and MAE measure per-pixel color error in RGB (higher PSNR and lower MAE are better), SSIM measures whether local structure and contrast survive the round trip through `Lab`, and Lab L1 is the error on the two chroma channels the model actually predicts.
+
+**Benchmark.** The zero-chroma baseline returns the grayscale input unchanged (`ab = 0`), so it already gets lightness exactly right; the gap between it and the model is the color the model adds. It is scored with exactly the same rows, padding mask and metric code as the trained checkpoint:
+
+```powershell
+python -m src.evaluation.colorization_metrics --baseline zero-chroma --prepared-dir preparation --split test --allow-official-test --device cpu --output-dir outputs/color_bench --no-save-images
+```
+
+Published colorizers such as Zhang et al. ECCV16 / SIGGRAPH17 (`richzhang/colorization`) are not wired in: comparing against them fairly needs their weights run on this same split and metric code, which this repository does not ship.
 
 ---
 

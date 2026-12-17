@@ -13,12 +13,18 @@ PyTorch project on **CUB-200-2011** exploring fine-grained bird classification f
 Ensemble validation/test metrics are full-split measurements (`1,200` / `5,794`). A separate validation-only horizontal-flip TTA check reached `91.00%`; `94%` was not reached.
 For the Scratch CNN (same `2,875,368`-parameter `ScratchClassifier`), the M1 baseline scored `50.67%` val / `47.15%` test / `46.88%` Macro-F1; M2 regularization (`configs/cls.yaml`) improved validation Top-1 by `+13.42 pp` and official test Top-1 by `+15.81 pp` (`+15.94 pp` Macro-F1).
 
-## Colorization Results (Pending Merge)
+## Colorization Results (Official Test, 5,794 Images, Photo Area Only)
 
-| Model | Params | Content PSNR | Content SSIM | Content MAE (0–255) | Reference |
-| --- | ---: | ---: | ---: | ---: | --- |
-| `ConvNeXtColorizer` (frozen `tiny.pt` + High-Res `L` skip) | — | — | — | — | [`docs/models.md`](docs/models.md#3-task-2-image-colorization-pending-merge) |
-| `Zero-Chroma (ab=0)` / `ECCV16` / `SIGGRAPH17` baselines | — | — | — | — | [`docs/models.md`](docs/models.md#3-task-2-image-colorization-pending-merge) |
+| Model | Params (trainable) | Content PSNR ↑ | Content SSIM ↑ | Content MAE (0–255) ↓ | Lab L1 ↓ | Reference |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `ConvNeXtColorizer` (frozen `tiny.pt` + High-Res `L` skip, L1, epoch 15) | 36,763,266 (8,944,674) | 24.54 dB | 0.9341 | 11.55 | 0.0668 | [`docs/models.md`](docs/models.md#3-task-2-image-colorization) |
+| Zero-Chroma baseline (`ab = 0`, i.e. the grayscale input) | 0 | run the command below | | | | [`docs/models.md`](docs/models.md#3-task-2-image-colorization) |
+
+The ConvNeXtColorizer row is the checkpoint selected on validation and scored once on the official test split (reported with PR #25). The Zero-Chroma row is the benchmark floor: it reproduces lightness exactly, so a useful colorizer must beat it on the same rows with the same metrics:
+
+```powershell
+python -m src.evaluation.colorization_metrics --baseline zero-chroma --prepared-dir preparation --split test --allow-official-test --device cpu --output-dir outputs/color_bench --no-save-images
+```
 
 ## Captioning Results (Official Test, 5,794 Images, `k=3`)
 
@@ -62,6 +68,20 @@ python -m src.cli evaluate --task caption --checkpoint outputs/cap_lstm_tuned/be
 python -m src.cli predict --task caption --checkpoint outputs/cap_lstm_tuned/best.pt --image path/to/bird.jpg --beam-size 3 --device cpu
 python -m src.evaluation.caption_benchmark --prepared-dir preparation --partition test --allow-official-test --batch-size 32 --num-beams 3 --device cuda --output-dir outputs/cap_lstm_tuned/blip_test
 
+# Task 2 colorization (cache export once, then train / evaluate / predict; needs classifier/tiny.pt)
+python -m src.models.backbone --checkpoint classifier/tiny.pt --splits train val test --output-dir outputs/cache
+python -m src.cli train --task colorization --config configs/colorization.yaml --prepared-dir preparation --run-dir outputs/color_run --device cuda
+python -m src.cli evaluate --task colorization --checkpoint outputs/color_run/best.pt --prepared-dir preparation --partition test --allow-official-test --output-dir outputs/color_eval --device cuda
+python -m src.cli predict --task colorization --checkpoint outputs/color_run/best.pt --image path/to/bird.jpg --output outputs/colorized.png --device cpu
+
+# Scratch CNN (YAML config; --prepared-dir / --run-dir override the YAML paths; every run is logged to MLflow)
+python -m src.cli train --config configs/cls.yaml --device cuda
+python -m src.cli tune --config configs/cls.yaml --device cuda
+python -m src.cli predict --checkpoint outputs/classification_run/best_model.pt --image path/to/bird.jpg
+
+# Graphical interface for all three tasks (see "Graphical Interface" below)
+python -m src.gui
+
 # Exploratory data analysis
 python -m src.eda.explore --full-training --split train
 
@@ -72,6 +92,26 @@ python -m pytest -q
 Drive prerequisites for Task 3 CLI reproduction:
 - `classifier/tiny.pt` and `classifier/tiny.pt.sha256` (`SHA-256: 98731eaf05477d5b928bb78d8e8e627c5b7c094e6c60ecde8c2c7351cc00409d`) for single-image `python -m src.cli predict --task caption`.
 - `outputs/cache/spatial_{train,val,test}_224.pt` (and `.sha256` sidecars / verified YAML digests) for `train --task caption` and `evaluate --task caption`.
+
+## Graphical Interface
+
+A Gradio app runs every task on one uploaded photo: species classification with a Grad-CAM overlay (ensemble or scratch CNN), colorization of the grayscale version next to the original, and a generated caption. It calls the same inference code as the CLI, so results match.
+
+```powershell
+pip install -r requirements-gui.txt
+python -m src.gui                       # opens http://127.0.0.1:7860
+python -m src.gui --scratch-checkpoint outputs/classification_run/best_model.pt --device cuda
+```
+
+Defaults: `classifier/bundle.json` (+ `tiny.pt`, `base.pt`), `outputs/color_run/best.pt`, and `outputs/cap_lstm_tuned/best.pt`. Pass `--bundle`, `--color-checkpoint`, `--caption-checkpoint` or `--encoder-checkpoint` to point at other files. A task whose weights are missing shows a short message instead of failing, and the "Loaded models" panel lists what was found.
+
+## Experiment Tracking
+
+Every training path logs to a local MLflow file store inside its run directory: pretrained runs (`--tracking mlflow`, default), scratch training and both tuning searches (`<output_dir>/mlruns`, `<output_dir>/tuning/mlruns`), captioning, and colorization. Browse any of them with:
+
+```powershell
+mlflow ui --backend-store-uri outputs/classification_run/mlruns
+```
 
 For scratch-CNN training, hyperparameter tuning, and `--checkpoint` CLI commands, see [`docs/classification_training_progress.md`](docs/classification_training_progress.md#integrated-cli-2026-11-03).
 
@@ -86,9 +126,10 @@ featherlens/
 ├── outputs/               # Ignored artifacts and local deliverables (spatial caches, checkpoints, plots)
 ├── preparation/           # Fixed 4,794 / 1,200 / 5,794 CUB classification split manifest
 ├── src/
-│   ├── cli_tasks/         # Modular CLI task handlers (caption.py)
+│   ├── cli_tasks/         # Modular CLI task handlers (caption.py, colorization.py)
 │   ├── data/              # Hugging Face loaders, EXIF/RGB image I/O, integrity audit, split builder, captioning, transforms
 │   ├── eda/               # Exploratory data analysis and figure generation
+│   ├── gui/               # Gradio interface for classification, Grad-CAM, colorization, and captioning
 │   ├── models/            # Pretrained encoder adapters, scratch CNN, contracts, backbone, Transformer & LSTM caption decoders
 │   ├── resnet50/          # Self-contained iNaturalist ResNet-50 train, head refit, search, eval, and Grad-CAM
 │   ├── training/          # Pretrained, scratch, and caption trainers, checkpoint verification, and tuning
@@ -98,6 +139,7 @@ featherlens/
 ├── tests/                 # Pytest suite mirroring src/
 ├── requirements.txt       # Pinned CPU dependencies
 ├── requirements-gpu.txt   # Non-torch dependencies for CUDA environments
+├── requirements-gui.txt   # Optional Gradio dependency for the graphical interface
 └── requirements-benchmarks.txt  # Optional zero-shot benchmark dependencies (transformers)
 ```
 
@@ -107,7 +149,7 @@ featherlens/
 flowchart TD
     A["CUB images"] --> B["CNN encoder (tiny.pt)"]
     B --> C["Classification head"]
-    B --> D["Colorization U-Net decoder (pending merge)"]
+    B --> D["Colorization U-Net decoder"]
     B --> E["Caption decoders (Transformer & LSTM+Bahdanau)"]
 ```
 
@@ -115,5 +157,5 @@ flowchart TD
 
 - [`docs/data.md`](docs/data.md) — Pinned Hugging Face sources, image normalization, integrity audit, and fixed split rules
 - [`docs/eda.md`](docs/eda.md) — Class distribution, geometry, color, and caption statistics across `5,994` training images
-- [`docs/models.md`](docs/models.md) — ConvNeXt ensemble, iNaturalist ResNet-50, Task 2 colorization status, Task 3 captioning results, and artifacts
+- [`docs/models.md`](docs/models.md) — ConvNeXt ensemble, iNaturalist ResNet-50, Task 2 colorization results, Task 3 captioning results, and artifacts
 - [`docs/classification_training_progress.md`](docs/classification_training_progress.md) — Scratch CNN baseline, tuning log, and CLI reference
