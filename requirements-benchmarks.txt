@@ -4,3 +4,7 @@
 #
 # Task 3 zero-shot BLIP captioning baseline (Salesforce/blip-image-captioning-base)
 transformers>=4.44,<5
+
+# Task 3 BLEU cross-check against nltk.translate.bleu_score.corpus_bleu
+# (tests/captioning/test_nltk_bleu_parity.py skips when nltk is missing)
+nltk>=3.9

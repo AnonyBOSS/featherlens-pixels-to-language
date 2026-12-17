@@ -14,6 +14,7 @@ from src.data.captioning import tokenize_caption
 
 __all__ = [
     "bleu_scores",
+    "caption_diversity",
     "evaluate_captions",
     "rouge_l",
     "sentence_rouge_l",
@@ -267,6 +268,38 @@ def rouge_l(
     return _compute_rouge_l_from_tokens(tokenized_hyps, tokenized_refs, beta_val)
 
 
+def _diversity_from_tokens(tokenized_hyps: list[tuple[str, ...]]) -> dict[str, float]:
+    count = len(tokenized_hyps)
+    unique = len(set(tokenized_hyps))
+    words = {token for tokens in tokenized_hyps for token in tokens}
+    return {
+        "unique_captions": float(unique),
+        "unique_caption_pct": float(100.0 * unique / count),
+        "vocab_used": float(len(words)),
+    }
+
+
+def caption_diversity(hyps: Sequence[str]) -> dict[str, float]:
+    """Count distinct captions and distinct words in generated captions.
+
+    Captions are compared after :func:`tokenize_caption`, so two captions that
+    differ only in case or punctuation count once. ``unique_caption_pct`` is
+    ``100 * unique_captions / len(hyps)``; ``vocab_used`` is the number of
+    distinct words across all captions. These are the "Unique %" and
+    "Vocab used" columns of the caption results tables.
+    """
+    if isinstance(hyps, (str, bytes)) or not isinstance(hyps, Sequence):
+        raise TypeError("hyps must be a sequence of strings")
+    if len(hyps) == 0:
+        raise ValueError("hyps must not be empty")
+    tokenized: list[tuple[str, ...]] = []
+    for index, hyp in enumerate(hyps):
+        if not isinstance(hyp, str):
+            raise TypeError(f"hyps[{index}] must be a str")
+        tokenized.append(tokenize_caption(hyp))
+    return _diversity_from_tokens(tokenized)
+
+
 def evaluate_captions(
     hyps: Sequence[str],
     refs: Sequence[Sequence[str]],
@@ -274,7 +307,8 @@ def evaluate_captions(
     smooth_epsilon: float = 0.1,
     beta: float = 1.0,
 ) -> dict[str, float]:
-    """Compute corpus BLEU-1..4, ROUGE-L, sample count, and average hypothesis length."""
+    """Compute corpus BLEU-1..4, ROUGE-L, sample count, average hypothesis length,
+    and the diversity stats of :func:`caption_diversity`."""
     epsilon = _validate_positive_float(smooth_epsilon, "smooth_epsilon")
     beta_val = _validate_positive_float(beta, "beta")
     tokenized_hyps, tokenized_refs = _validate_and_tokenize_corpus(hyps, refs)
@@ -287,4 +321,5 @@ def evaluate_captions(
         **rouge,
         "num_samples": num_samples,
         "avg_hyp_len": float(avg_hyp_len),
+        **_diversity_from_tokens(tokenized_hyps),
     }

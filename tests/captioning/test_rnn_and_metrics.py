@@ -9,6 +9,7 @@ import torch
 
 from src.evaluation.caption_metrics import (
     bleu_scores,
+    caption_diversity,
     evaluate_captions,
     rouge_l,
     sentence_rouge_l,
@@ -219,12 +220,34 @@ def test_evaluate_captions_combines_metrics_and_length_stats():
         "rouge_l_recall",
         "num_samples",
         "avg_hyp_len",
+        "unique_captions",
+        "unique_caption_pct",
+        "vocab_used",
     }
     assert set(report) == expected_keys
     assert report["num_samples"] == 2.0
     assert report["avg_hyp_len"] == pytest.approx((7 + 2) / 2)
     assert report["bleu_4"] == pytest.approx(bleu_scores(hyps, refs)["bleu_4"])
     assert report["rouge_l"] == pytest.approx(rouge_l(hyps, refs)["rouge_l"])
+    assert (report["unique_captions"], report["unique_caption_pct"], report["vocab_used"]) == (2.0, 100.0, 8.0)
+
+
+def test_caption_diversity_counts_distinct_captions_and_words():
+    hyps = [
+        "A bird with a white belly.",
+        "a bird with a white belly",  # same caption after tokenization
+        "a bird with a red crown",
+        "a bird with a white belly",
+    ]
+    stats = caption_diversity(hyps)
+    assert stats["unique_captions"] == 2.0
+    assert stats["unique_caption_pct"] == pytest.approx(50.0)
+    assert stats["vocab_used"] == 7.0  # a bird with white belly red crown
+    assert stats == {key: evaluate_captions(hyps, [["a bird"]] * 4)[key] for key in stats}
+    with pytest.raises(ValueError):
+        caption_diversity([])
+    with pytest.raises(TypeError):
+        caption_diversity("a bird")
 
 
 # --- Validation -------------------------------------------------------------------
