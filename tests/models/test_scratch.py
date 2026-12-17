@@ -212,3 +212,43 @@ def test_cls_yaml_matches_simplified_regularization_and_activation():
     )
     assert train_cfg.weight_decay == 0.0005
 
+
+def test_cls_yaml_regularized_recipe_loads_cleanly():
+    from pathlib import Path
+    import yaml
+    from src.training.scratch_trainer import TrainingConfig
+
+    cfg = yaml.safe_load(Path("configs/cls.yaml").read_text(encoding="utf-8"))
+    assert cfg["data"]["prepared_dir"] == "preparation"
+    assert cfg["data"]["batch_size"] == 64
+    assert cfg["data"]["augment_mode"] == "hybrid_bird"
+
+    tr = cfg["training"]
+    warmup_raw = tr.get("warmup_epochs")
+    train_cfg = TrainingConfig(
+        epochs=int(tr["epochs"]),
+        learning_rate=float(tr["learning_rate"]),
+        weight_decay=float(tr["weight_decay"]),
+        label_smoothing=float(tr["label_smoothing"]),
+        seed=int(tr["seed"]),
+        optimizer=str(tr["optimizer"]),
+        amp=bool(tr["amp"]),
+        nesterov=bool(tr.get("nesterov", False)),
+        decouple_bn_bias_wd=bool(tr.get("decouple_bn_bias_wd", False)),
+        warmup_epochs=None if warmup_raw is None else int(warmup_raw),
+        min_lr_ratio=float(tr.get("min_lr_ratio", 0.01)),
+        mixup_cutmix_prob=float(tr.get("mixup_cutmix_prob", 0.0)),
+        mixup_alpha=float(tr.get("mixup_alpha", 0.4)),
+        cutmix_alpha=float(tr.get("cutmix_alpha", 1.0)),
+        ema_decay=float(tr.get("ema_decay", 0.0)),
+        cooldown_epochs=int(tr.get("cooldown_epochs", 0)),
+    )
+    assert train_cfg.optimizer == "sgd"
+    assert train_cfg.nesterov is True
+    assert train_cfg.decouple_bn_bias_wd is True
+    assert train_cfg.warmup_epochs == 10
+    assert train_cfg.min_lr_ratio == pytest.approx(0.0002)
+    assert train_cfg.mixup_cutmix_prob == pytest.approx(0.8)
+    assert train_cfg.ema_decay == pytest.approx(0.995)
+    assert train_cfg.cooldown_epochs == 20
+

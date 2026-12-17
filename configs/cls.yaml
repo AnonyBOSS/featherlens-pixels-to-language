@@ -2,11 +2,12 @@
 task: classification
 
 data:
-  prepared_dir: "outputs/preparation"
-  batch_size: 32
+  prepared_dir: "preparation"
+  batch_size: 64
   num_workers: 4
   seed: 42
   strong_augment: true
+  augment_mode: "hybrid_bird"
 
 model:
   architecture: "scratch_resnet"
@@ -16,10 +17,19 @@ model:
 
 training:
   epochs: 300
-  optimizer: "adam"         # "adam", "sgd", "adagrad"
-  learning_rate: 0.001
+  optimizer: "sgd"         # "adam", "sgd", "adagrad"
+  learning_rate: 0.05
   weight_decay: 0.0005
   label_smoothing: 0.1
+  nesterov: true
+  decouple_bn_bias_wd: true
+  warmup_epochs: 10
+  min_lr_ratio: 0.0002
+  mixup_cutmix_prob: 0.8
+  mixup_alpha: 0.4
+  cutmix_alpha: 1.0
+  ema_decay: 0.995
+  cooldown_epochs: 20
   seed: 42
   amp: true
 

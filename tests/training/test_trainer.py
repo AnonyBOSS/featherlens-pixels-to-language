@@ -920,3 +920,85 @@ def test_fit_f1_selects_earliest_best_and_uses_f1_delta_for_stopping(api, tmp_pa
     assert latest['early_stop_best'] == 0.5
     assert latest['bad_epochs'] == 3
     assert run_tiny(api, tmp_path, config, resume=True) == result
+
+
+def test_build_optimizer_sgd_nesterov_and_decoupled_wd(api):
+    model = nn.Sequential(
+        nn.Conv2d(3, 8, kernel_size=3, padding=1),
+        nn.BatchNorm2d(8),
+        nn.Flatten(),
+        nn.Linear(8 * 4 * 4, NUM_CLASSES),
+    )
+    config = make_config(
+        api,
+        optimizer="sgd",
+        learning_rate=0.05,
+        weight_decay=0.0005,
+        nesterov=True,
+        decouple_bn_bias_wd=True,
+    )
+    opt = api.build_optimizer(model, config)
+    assert isinstance(opt, torch.optim.SGD)
+    assert len(opt.param_groups) == 2
+    assert opt.param_groups[0]["weight_decay"] == pytest.approx(0.0005)
+    assert all(p.ndim >= 2 for p in opt.param_groups[0]["params"])
+    assert opt.param_groups[1]["weight_decay"] == 0.0
+    assert all(p.ndim < 2 for p in opt.param_groups[1]["params"])
+    assert opt.param_groups[0]["nesterov"] is True
+    assert opt.param_groups[1]["nesterov"] is True
+
+
+def test_scratch_regularized_smoke_mixup_ema_cooldown_deterministic(api):
+    class _TransformHolder(Dataset):
+        def __init__(self, count: int, seed: int):
+            gen = torch.Generator().manual_seed(seed)
+            self.images = torch.randn(count, 3, 32, 32, generator=gen)
+            self.labels = torch.randint(0, NUM_CLASSES, (count,), generator=gen)
+            self.transform = type("DummyHybrid", (), {"strong": True})()
+
+        def __len__(self):
+            return len(self.images)
+
+        def __getitem__(self, idx: int):
+            return {"image": self.images[idx], "label": self.labels[idx]}
+
+    def make_loaders():
+        return {
+            "train": DataLoader(_TransformHolder(12, seed=1), batch_size=4, shuffle=False),
+            "val": make_loader(8, seed=2),
+        }
+
+    config = make_config(
+        api,
+        epochs=2,
+        optimizer="sgd",
+        learning_rate=0.05,
+        weight_decay=0.0005,
+        label_smoothing=0.1,
+        nesterov=True,
+        decouple_bn_bias_wd=True,
+        warmup_epochs=1,
+        min_lr_ratio=0.0002,
+        mixup_cutmix_prob=0.8,
+        mixup_alpha=0.4,
+        cutmix_alpha=1.0,
+        ema_decay=0.995,
+        cooldown_epochs=1,
+        seed=42,
+    )
+
+    m1 = make_model()
+    l1 = make_loaders()
+    r1 = api.train_classification(m1, l1, config)
+    assert m1.training is True
+    assert l1["train"].dataset.transform.strong is False
+    assert len(r1.reports) == 2
+    assert set(r1.best_state) == set(m1.state_dict())
+    assert all(t.device.type == "cpu" for t in r1.best_state.values())
+    assert all(math.isfinite(x) for rep in r1.reports for x in (rep.train_loss, rep.val_loss, rep.learning_rate))
+
+    r2 = api.train_classification(make_model(), make_loaders(), config)
+    assert r1.reports == r2.reports
+    assert r1.best_epoch == r2.best_epoch
+    for key in r1.best_state:
+        torch.testing.assert_close(r1.best_state[key], r2.best_state[key])
