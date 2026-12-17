@@ -96,8 +96,10 @@ def beam_search(
 
     Each row starts with ``<bos>``, holds at least one word, ends with exactly
     one ``<eos>`` (forced at ``max_len``), and is right-padded with ``<pad>``.
-    Finished beams are ranked by ``log_prob / length ** length_penalty``, where
-    length counts the words plus ``<eos>``. ``no_repeat_ngram=n`` forbids
+    Finished captions leave the beam and go into a per-image pool, so the search
+    keeps ``beam_size`` live beams to the end; pooled captions are ranked by
+    ``log_prob / length ** length_penalty``, where length counts the words plus
+    ``<eos>``. ``no_repeat_ngram=n`` forbids
     repeating any n-gram in a caption.
 
     The decoder runs in eval mode (no dropout) and its previous train/eval mode
@@ -124,17 +126,34 @@ def _run_beam_search(
     length_penalty: float,
     no_repeat_ngram: int,
 ) -> torch.Tensor:
+    """Beam search that keeps ``beam_size`` live beams and a separate finished pool.
+
+    A beam that emits ``<eos>`` leaves the live set and goes into its image's
+    pool, scored by ``log_prob / length ** length_penalty``; the freed slot is
+    refilled by the next best live candidate, so the search never narrows just
+    because a short generic caption finished early. Live beams are pruned on raw
+    log-prob, which is the same as pruning on the normalized score because every
+    live beam of an image has the same length at a given step. An image stops
+    once its pool holds ``beam_size`` captions and no live beam can still beat
+    the worst of them (live scores only fall, and the best a live beam can be
+    normalized to is at the longest possible length). The best pooled caption
+    is returned.
+    """
     batch, beams, device = feats.shape[0], beam_size, feats.device
     beam_feats = feats.repeat_interleave(beams, dim=0)
     sequences = torch.full((batch * beams, 1), BOS_ID, dtype=torch.int64, device=device)
     # Only beam 0 is live at the start, so the first step cannot pick duplicates.
     scores = torch.full((batch, beams), float("-inf"), device=device)
     scores[:, 0] = 0.0
-    finished = torch.zeros(batch * beams, dtype=torch.bool, device=device)
+    pools: list[list[tuple[float, list[int]]]] = [[] for _ in range(batch)]
+    done = [False] * batch
+    longest = float(max_len - 1)  # words + <eos>
+
+    def normalize(score: float, length: int | float) -> float:
+        return score / (float(length) ** length_penalty)
 
     for step in range(max_len - 1):
-        # Every decoder sees the full frozen signature. Live beams hold no <pad>;
-        # a finished beam's trailing <pad> outputs are discarded below.
+        # Every decoder sees the full frozen signature. Live beams hold no <pad>.
         pad_mask = torch.zeros_like(sequences, dtype=torch.bool)
         logits = decoder(beam_feats, sequences, pad_mask)[:, -1].float()
         log_probs = torch.log_softmax(logits, dim=-1)
@@ -151,26 +170,68 @@ def _run_beam_search(
                 banned = _repeated_ngram_tokens(sequence, no_repeat_ngram)
                 if banned:
                     log_probs[row, list(banned)] = float("-inf")
-        # A finished beam can only append <pad>, which keeps its score unchanged.
-        log_probs[finished] = float("-inf")
-        log_probs[finished, PAD_ID] = 0.0
 
         vocab_size = log_probs.shape[-1]
         candidates = (scores.reshape(-1, 1) + log_probs).reshape(batch, beams * vocab_size)
-        scores, flat_index = candidates.topk(beams, dim=-1)
-        source_beam = flat_index // vocab_size
-        next_token = (flat_index % vocab_size).reshape(-1, 1)
-        rows = (torch.arange(batch, device=device).unsqueeze(1) * beams + source_beam).reshape(-1)
+        # 2k candidates always hold k that are not <eos>: each beam adds at most one <eos>.
+        top_scores, top_index = candidates.topk(min(2 * beams, candidates.shape[1]), dim=-1)
+        top_scores, top_index = top_scores.tolist(), top_index.tolist()
+        prefixes = sequences.tolist()
+        length = step + 1  # words + <eos> if a beam closes now
+
+        next_rows: list[int] = []
+        next_tokens: list[int] = []
+        next_scores: list[float] = []
+        for image in range(batch):
+            live: list[tuple[int, int, float]] = []
+            for rank, (score, flat) in enumerate(zip(top_scores[image], top_index[image])):
+                if len(live) == beams:
+                    break
+                row, token = image * beams + flat // vocab_size, flat % vocab_size
+                if done[image] or score == float("-inf"):
+                    live.append((row, PAD_ID if done[image] else token, float("-inf")))
+                    continue
+                if token == EOS_ID:
+                    if rank < beams:
+                        pools[image].append((normalize(score, length), prefixes[row][1:]))
+                    continue
+                live.append((row, token, score))
+            while len(live) < beams:  # nothing left to extend: keep dead slots
+                live.append((image * beams, PAD_ID, float("-inf")))
+            for row, token, score in live:
+                next_rows.append(row)
+                next_tokens.append(token)
+                next_scores.append(score)
+
+            pool = pools[image]
+            if not done[image] and pool:
+                pool.sort(key=lambda item: item[0], reverse=True)
+                del pool[beams:]
+                best_live = max(score for _, _, score in live)
+                if best_live == float("-inf"):
+                    done[image] = True
+                elif len(pool) == beams and normalize(best_live, longest) <= pool[-1][0]:
+                    done[image] = True
+
+        rows = torch.tensor(next_rows, dtype=torch.int64, device=device)
+        next_token = torch.tensor(next_tokens, dtype=torch.int64, device=device).reshape(-1, 1)
         sequences = torch.cat([sequences[rows], next_token], dim=1)
-        finished = finished[rows] | next_token.squeeze(1).eq(EOS_ID)
-        if finished.all():
+        scores = torch.tensor(next_scores, device=device).reshape(batch, beams)
+        if all(done):
             break
 
-    lengths = sequences[:, 1:].ne(PAD_ID).sum(dim=1).clamp(min=1).float().reshape(batch, beams)
-    best = (scores / lengths.pow(length_penalty)).argmax(dim=-1)
-    chosen = sequences.reshape(batch, beams, -1)[torch.arange(batch, device=device), best]
-    width = int(chosen.ne(PAD_ID).sum(dim=1).max())
-    return chosen[:, :width]
+    chosen: list[list[int]] = []
+    for image in range(batch):
+        if pools[image]:
+            words = max(pools[image], key=lambda item: item[0])[1]
+        else:  # unreachable: the last step closes every live beam
+            words = sequences[image * beams, 1:].tolist()[: max_len - 2]
+        chosen.append([BOS_ID, *words, EOS_ID])
+    width = max(len(tokens) for tokens in chosen)
+    output = torch.full((batch, width), PAD_ID, dtype=torch.int64, device=device)
+    for image, tokens in enumerate(chosen):
+        output[image, : len(tokens)] = torch.tensor(tokens, dtype=torch.int64, device=device)
+    return output
 
 
 # --- decoder factory and loss ------------------------------------------------------

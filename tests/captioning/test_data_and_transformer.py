@@ -668,6 +668,23 @@ def test_length_penalty_trades_probability_for_length():
     assert beam_search(decoder, one_image(), beam_size=2, length_penalty=2.0).tolist() == [[BOS_ID, 4, 6, 7, EOS_ID]]
 
 
+def test_finished_beams_do_not_hold_live_slots():
+    # k=2. After step 1 the short caption <bos> 4 <eos> (0.40) has finished. The old
+    # search kept it in the beam, so only 5 6 (0.306) stayed live and 5 7 (0.294) was
+    # pruned. With a separate finished pool both stay live, and with
+    # length_penalty=1 5 7 <eos> (log 0.291 / 3) beats 4 <eos> (log 0.40 / 2).
+    decoder = MarkovDecoder({
+        BOS_ID: {4: 0.40, 5: 0.60},
+        4: {EOS_ID: 0.99},
+        5: {6: 0.51, 7: 0.49},
+        6: {6: 0.01},  # a dead end: every next token is unlikely
+        7: {EOS_ID: 0.99},
+    })
+    assert beam_search(decoder, one_image(), beam_size=2, length_penalty=1.0).tolist() == [[BOS_ID, 5, 7, EOS_ID]]
+    # Without a length penalty the short caption is still the most likely one.
+    assert beam_search(decoder, one_image(), beam_size=2, length_penalty=0.0).tolist() == [[BOS_ID, 4, EOS_ID]]
+
+
 def test_no_repeat_ngram_blocks_loops():
     # The model wants to loop 4 5 4 5 ... forever.
     decoder = MarkovDecoder({BOS_ID: {4: 0.9}, 4: {5: 0.9}, 5: {4: 0.9}})
