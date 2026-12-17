@@ -93,6 +93,22 @@ Drive prerequisites for Task 3 CLI reproduction:
 - `classifier/tiny.pt` and `classifier/tiny.pt.sha256` (`SHA-256: 98731eaf05477d5b928bb78d8e8e627c5b7c094e6c60ecde8c2c7351cc00409d`) for single-image `python -m src.cli predict --task caption`.
 - `outputs/cache/spatial_{train,val,test}_224.pt` (and `.sha256` sidecars / verified YAML digests) for `train --task caption` and `evaluate --task caption`.
 
+## Trained Weights (Team Drive)
+
+Model files are too large for Git and live in the team Drive folder linked in the submission. Unzip each one so the files land at these paths (all are ignored by Git):
+
+| Drive file | Unzip / copy to | Used by |
+| --- | --- | --- |
+| `Team18_ConvNeXt_Tiny_Base_Ensemble.zip` | `featherlens-pretrained/classifier/*` -> `classifier/` | Task 1 ensemble CLI and GUI (`bundle.json`, `tiny.pt`, `base.pt`) |
+| `selected_scratch_resnet_224.zip` | `selected_scratch_resnet_224/model.pt` -> `outputs/scratch_m2/model.pt` | Task 1 scratch CNN (GUI `--scratch-checkpoint`) |
+| `selected_resnet50_320.zip` | `selected_resnet50_320/` -> `outputs/resnet50_320/` | Task 1 ResNet-50 comparison |
+| `Task2_Colorization_Weights_For_Loay.zip` | `color_l1_frozen/best.pt` -> `outputs/color_run/best.pt` | Task 2 colorization CLI and GUI (selected L1 frozen run) |
+| `selected_caption_lstm_224.zip` | all files -> `outputs/cap_lstm_tuned/` | Task 3 LSTM captioning CLI and GUI |
+| `selected_caption_transformer_224.zip` | all files -> `outputs/cap_transf/` | Task 3 Transformer captioning |
+| `spatial_{train,val,test}_224.pt` | `outputs/cache/` | Task 3 caption training and evaluation |
+
+`SHA256SUMS.txt` in the same folder lists digests for the feature caches and the caption and scratch zips; the ensemble zip carries its own `SHA256SUMS.json`. Check with `sha256sum -c` (or `Get-FileHash` on Windows) before use.
+
 ## Graphical Interface
 
 A Gradio app runs every task on one uploaded photo: species classification with a Grad-CAM overlay (ensemble or scratch CNN), colorization of the grayscale version next to the original, and a generated caption. It calls the same inference code as the CLI, so results match.
@@ -100,7 +116,7 @@ A Gradio app runs every task on one uploaded photo: species classification with 
 ```powershell
 pip install -r requirements-gui.txt
 python -m src.gui                       # opens http://127.0.0.1:7860
-python -m src.gui --scratch-checkpoint outputs/classification_run/best_model.pt --device cuda
+python -m src.gui --scratch-checkpoint outputs/scratch_m2/model.pt --device cuda
 ```
 
 Defaults: `classifier/bundle.json` (+ `tiny.pt`, `base.pt`), `outputs/color_run/best.pt`, and `outputs/cap_lstm_tuned/best.pt`. Pass `--bundle`, `--color-checkpoint`, `--caption-checkpoint` or `--encoder-checkpoint` to point at other files. A task whose weights are missing shows a short message instead of failing, and the "Loaded models" panel lists what was found.
