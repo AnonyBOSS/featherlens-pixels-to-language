@@ -403,8 +403,14 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
     device = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu"))
     decoder, vocabulary, payload = load_caption_checkpoint(args.checkpoint, device=device)
     run_config = payload["run_config"]
-    if run_config is None:
-        raise ValueError("checkpoint has no run_config; train it with the current trainer")
+    if run_config is None:  # same fallback as ``evaluate --task caption``
+        from src.training.caption_trainer import load_caption_run_config
+
+        config_path = Path("configs") / f"caption_{payload['decoder']['name']}.yaml"
+        print(f"checkpoint has no run settings; using data and decoding from {config_path}", file=sys.stderr)
+        run_config = {**load_caption_run_config(config_path).to_dict(), "max_len": decoder.config.max_len}
+    if args.cache_dir:
+        run_config = {**run_config, "cache_dir": args.cache_dir}
     prepared_dir = Path(args.prepared_dir or run_config["prepared_dir"])
     cache, captions = _load_split(run_config, prepared_dir, args.partition)
     dataset = CaptionFeatureDataset(cache, captions, vocabulary, mode="images")
@@ -466,6 +472,7 @@ def _build_parser() -> argparse.ArgumentParser:
     sweep = commands.add_parser("sweep", help="beam size x length penalty grid")
     sweep.add_argument("--checkpoint", required=True)
     sweep.add_argument("--prepared-dir")
+    sweep.add_argument("--cache-dir", help="override the checkpoint's cache_dir (e.g. a run trained on Colab)")
     sweep.add_argument("--partition", default="val", choices=["val", "test"])
     sweep.add_argument("--allow-official-test", action="store_true")
     sweep.add_argument("--beam-sizes", type=int, nargs="+", default=[1, 3, 5])
