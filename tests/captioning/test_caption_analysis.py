@@ -1,0 +1,114 @@
+"""Offline tests for src.evaluation.caption_analysis (baselines, collapse, bootstrap, CLI)."""
+from __future__ import annotations
+
+import json
+
+import pytest
+import torch
+
+from src.evaluation.caption_analysis import (
+    _ConstantScorer,
+    best_constant_caption,
+    collapse_report,
+    consensus_caption,
+    main,
+    most_frequent_caption,
+    nearest_neighbour_captions,
+    paired_bootstrap,
+    pool_features,
+)
+from src.evaluation.caption_metrics import bleu_scores, evaluate_captions, rouge_l
+
+TRAIN = {
+    0: ("a bird with a white belly", "A bird with a white belly.", "a small brown bird"),
+    1: ("a red bird with black wings", "a bird with a white belly", "this bird is red"),
+    2: ("a yellow bird with a short beak", "a tiny yellow bird", "yellow bird short beak"),
+}
+VAL_REFS = [
+    ["a red bird with black wings and a white belly", "this bird is red with black wings"],
+    ["a yellow bird with a short pointed beak", "a small yellow bird with a short beak"],
+    ["a brown bird with a white belly", "this small bird has a white belly"],
+]
+
+
+def test_most_frequent_caption_counts_after_tokenization():
+    assert most_frequent_caption(TRAIN) == "a bird with a white belly"
+
+
+@pytest.mark.parametrize("caption", ["a bird with a white belly", "a yellow bird", "red", "a red bird with black wings"])
+def test_constant_scorer_matches_corpus_bleu(caption):
+    expected = bleu_scores([caption] * len(VAL_REFS), VAL_REFS)["bleu_4"]
+    assert _ConstantScorer(VAL_REFS).bleu_4(tuple(caption.split())) == pytest.approx(expected, abs=1e-12)
+
+
+def test_best_constant_caption_is_the_best_candidate_on_val():
+    caption, score = best_constant_caption(TRAIN, VAL_REFS)
+    candidates = {" ".join(c.lower().strip(".").split()) for refs in TRAIN.values() for c in refs}
+    scores = {c: bleu_scores([c] * 3, VAL_REFS)["bleu_4"] for c in candidates}
+    assert score == pytest.approx(max(scores.values()))
+    assert scores[caption] == pytest.approx(score)
+
+
+def test_consensus_caption_picks_the_most_central_reference():
+    refs = ["a red bird with black wings", "a red bird with dark wings", "an owl at night"]
+    assert consensus_caption(refs) in refs[:2]
+    assert consensus_caption(["only one"]) == "only one"
+
+
+def test_nearest_neighbour_uses_cosine_on_pooled_features():
+    train = {"features": torch.tensor([[[1.0, 0.0]], [[0.0, 1.0]]], dtype=torch.float16)}
+    query = {"features": torch.tensor([[[0.1, 0.9], [0.0, 1.0]], [[2.0, 0.1], [1.0, 0.0]]], dtype=torch.float16)}
+    captions, neighbours = nearest_neighbour_captions(
+        pool_features(query), pool_features(train), [["left caption"], ["up caption"]])
+    assert neighbours == [1, 0]
+    assert captions == ["up caption", "left caption"]
+
+
+def test_collapse_report_counts_top_captions():
+    hyps = ["a bird", "a bird", "A bird.", "a red bird"]
+    refs = [["x y"], ["x z"], ["x y"], ["w"]]
+    report = collapse_report(hyps, refs, top=1)
+    assert report["top_captions"] == [{"caption": "a bird", "count": 3, "share_pct": 75.0}]
+    assert report["model"]["unique_captions"] == 2.0
+    assert report["human_first_reference"]["unique_captions"] == 3.0
+    assert report["singleton_captions"] == 1 and report["top_1_share_pct"] == 75.0
+
+
+def test_paired_bootstrap_matches_corpus_metrics_and_detects_a_clear_gap():
+    refs = [["a red bird with black wings", "a red bird"], ["a yellow bird with a short beak"]] * 20
+    good = [r[0] for r in refs]
+    bad = ["an owl at night in a tree"] * len(refs)
+    result = paired_bootstrap(good, bad, refs, samples=200)
+    gap = bleu_scores(good, refs)["bleu_4"] - bleu_scores(bad, refs)["bleu_4"]
+    assert result["bleu_4"]["a_minus_b"] == pytest.approx(gap)
+    assert result["rouge_l"]["a_minus_b"] == pytest.approx(rouge_l(good, refs)["rouge_l"] - rouge_l(bad, refs)["rouge_l"])
+    assert result["bleu_4"]["significant"] and result["bleu_4"]["a_wins_pct"] == 100.0
+
+    same = paired_bootstrap(good, good, refs, samples=50)
+    assert same["bleu_4"]["a_minus_b"] == 0.0 and not same["bleu_4"]["significant"]
+    with pytest.raises(ValueError):
+        paired_bootstrap(good, bad[:-1], refs)
+
+
+def _write_predictions(path, hyps, refs):
+    path.write_text("".join(json.dumps({"source_row": i, "hypothesis": h, "references": r}) + "\n"
+                            for i, (h, r) in enumerate(zip(hyps, refs))), encoding="utf-8")
+
+
+def test_collapse_and_bootstrap_cli(tmp_path):
+    refs = [["a red bird"], ["a yellow bird"], ["a blue bird"]]
+    a, b = tmp_path / "a.jsonl", tmp_path / "b.jsonl"
+    _write_predictions(a, ["a red bird", "a yellow bird", "a blue bird"], refs)
+    _write_predictions(b, ["a bird", "a bird", "a bird"], refs)
+    assert main(["collapse", str(a), str(b), "--output-dir", str(tmp_path)]) == 0
+    report = json.loads((tmp_path / "collapse_report.json").read_text())
+    assert report["b"]["model"]["unique_captions"] == 1.0
+    assert main(["bootstrap", str(a), str(b), "--samples", "20", "--output-dir", str(tmp_path)]) == 0
+    assert (tmp_path / "bootstrap_a_vs_b.json").is_file()
+
+
+def test_official_test_needs_the_guard():
+    with pytest.raises(ValueError, match="allow-official-test"):
+        main(["baselines", "--partitions", "test"])
+    with pytest.raises(ValueError, match="allow-official-test"):
+        main(["sweep", "--checkpoint", "x.pt", "--partition", "test"])
