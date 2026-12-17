@@ -10,6 +10,7 @@ from src.evaluation.caption_analysis import (
     _ConstantScorer,
     best_constant_caption,
     collapse_report,
+    colour_report,
     consensus_caption,
     main,
     most_frequent_caption,
@@ -112,3 +113,26 @@ def test_official_test_needs_the_guard():
         main(["baselines", "--partitions", "test"])
     with pytest.raises(ValueError, match="allow-official-test"):
         main(["sweep", "--checkpoint", "x.pt", "--partition", "test"])
+
+
+def test_colour_report_counts_hallucinated_and_missed_colours():
+    hyps = ["a grey bird with a red crown", "a yellow bird"]
+    refs = [
+        ["a gray bird with a black crown", "grey bird", "a gray and black bird"],
+        ["a blue bird", "a blue bird with yellow belly", "blue wings"],
+    ]
+    report = colour_report(hyps, refs, consensus=3)
+    # mentions: grey, red | yellow -> red is hallucinated (grey == gray)
+    assert report["colour_mentions"] == 3 and report["hallucinated_mentions"] == 1
+    assert report["hallucination_rate_pct"] == pytest.approx(100 / 3)
+    assert report["images_with_hallucinated_colour_pct"] == 50.0
+    # consensus colours: grey (3 refs) in image 1, blue (3 refs) in image 2 -> only grey found
+    assert report["consensus_colours"] == 2 and report["consensus_recall_pct"] == 50.0
+    assert report["per_colour"]["red"] == {"mentions": 1, "hallucinated": 1}
+
+
+def test_colours_cli(tmp_path):
+    path = tmp_path / "p.jsonl"
+    _write_predictions(path, ["a red bird"], [["a red bird"]])
+    assert main(["colours", str(path), "--output-dir", str(tmp_path)]) == 0
+    assert json.loads((tmp_path / "colour_report.json").read_text())["p"]["hallucinated_mentions"] == 0

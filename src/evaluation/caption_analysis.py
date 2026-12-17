@@ -8,6 +8,9 @@ These answer the questions a high BLEU on CUB raises (review F1, F5, F12):
   on ``val`` only, then scored once on each partition).
 * ``collapse``: how many distinct captions a model emits, which ones dominate, and
   how that compares with one human reference per image.
+* ``colours``: colour hallucination: how often a colour word in a generated caption
+  appears in none of the image's references, and how often a colour most
+  references agree on is missing.
 * ``bootstrap``: a paired bootstrap over images for the BLEU-4 / ROUGE-L gap
   between two prediction files of the same split.
 * ``sweep``: beam size x length penalty grid for one checkpoint on one split.
@@ -38,8 +41,10 @@ from src.data.captioning import load_spatial_cache, load_split_captions, tokeniz
 from src.evaluation.caption_metrics import caption_diversity, evaluate_captions, sentence_rouge_l
 
 __all__ = [
+    "COLOUR_WORDS",
     "best_constant_caption",
     "collapse_report",
+    "colour_report",
     "consensus_caption",
     "most_frequent_caption",
     "nearest_neighbour_captions",
@@ -206,6 +211,64 @@ def collapse_report(hypotheses: Sequence[str], references: Sequence[Sequence[str
         "top_1_share_pct": 100.0 * ranked[0][1] / images,
         "top_10_share_pct": 100.0 * sum(count for _, count in ranked[:10]) / images,
         "singleton_captions": sum(1 for _, count in ranked if count == 1),
+    }
+
+
+# --- colour hallucination ----------------------------------------------------------
+
+# Plumage colour words that occur in CUB captions; synonyms map to one name.
+COLOUR_WORDS = {
+    "black": "black", "white": "white", "red": "red", "yellow": "yellow", "blue": "blue",
+    "brown": "brown", "grey": "grey", "gray": "grey", "orange": "orange", "green": "green",
+    "purple": "purple", "pink": "pink", "olive": "olive", "tan": "tan", "buff": "buff",
+    "rufous": "rufous", "chestnut": "chestnut", "golden": "gold", "gold": "gold",
+    "cream": "cream", "beige": "beige", "teal": "teal", "maroon": "maroon", "crimson": "crimson",
+    "iridescent": "iridescent", "silver": "silver", "rust": "rust", "rusty": "rust",
+}
+
+
+def _colours(text: str) -> set[str]:
+    return {COLOUR_WORDS[token] for token in tokenize_caption(text) if token in COLOUR_WORDS}
+
+
+def colour_report(
+    hypotheses: Sequence[str], references: Sequence[Sequence[str]], *, consensus: int = 3,
+) -> dict[str, Any]:
+    """Colour hallucination and omission rates of generated captions.
+
+    A colour in a caption is *hallucinated* when none of the image's references
+    names it. A colour is a *consensus colour* when at least ``consensus``
+    references name it; it is *missed* when the caption does not. Rates are per
+    colour mention, plus the share of images with at least one hallucinated colour.
+    """
+    if len(hypotheses) != len(references) or not hypotheses:
+        raise ValueError("hypotheses and references must be non-empty and the same length")
+    mentions = hallucinated = consensus_total = consensus_found = images_with_error = 0
+    per_colour: dict[str, dict[str, int]] = {}
+    for hyp, refs in zip(hypotheses, references):
+        said = _colours(hyp)
+        ref_sets = [_colours(ref) for ref in refs]
+        seen = set().union(*ref_sets) if ref_sets else set()
+        agreed = {c for c in seen if sum(c in r for r in ref_sets) >= consensus}
+        wrong = said - seen
+        mentions += len(said)
+        hallucinated += len(wrong)
+        images_with_error += bool(wrong)
+        consensus_total += len(agreed)
+        consensus_found += len(agreed & said)
+        for colour in said:
+            row = per_colour.setdefault(colour, {"mentions": 0, "hallucinated": 0})
+            row["mentions"] += 1
+            row["hallucinated"] += colour in wrong
+    return {
+        "num_images": len(hypotheses),
+        "colour_mentions": mentions,
+        "hallucinated_mentions": hallucinated,
+        "hallucination_rate_pct": 100.0 * hallucinated / mentions if mentions else 0.0,
+        "images_with_hallucinated_colour_pct": 100.0 * images_with_error / len(hypotheses),
+        "consensus_colours": consensus_total,
+        "consensus_recall_pct": 100.0 * consensus_found / consensus_total if consensus_total else 0.0,
+        "per_colour": dict(sorted(per_colour.items(), key=lambda item: -item[1]["mentions"])),
     }
 
 
@@ -377,6 +440,20 @@ def _cmd_collapse(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_colours(args: argparse.Namespace) -> int:
+    reports = {}
+    for path in map(Path, args.predictions):
+        rows = _read_jsonl(path)
+        report = colour_report([row["hypothesis"] for row in rows], [row["references"] for row in rows],
+                               consensus=args.consensus)
+        reports[path.stem] = report
+        print(f"{path.stem}: {report['hallucination_rate_pct']:.2f}% of colour mentions hallucinated, "
+              f"{report['images_with_hallucinated_colour_pct']:.2f}% of images, consensus recall "
+              f"{report['consensus_recall_pct']:.2f}%", flush=True)
+    _write_json(Path(args.output_dir) / "colour_report.json", reports)
+    return 0
+
+
 def _cmd_bootstrap(args: argparse.Namespace) -> int:
     rows_a, rows_b = _read_jsonl(Path(args.a)), _read_jsonl(Path(args.b))
     by_row_b = {row["source_row"]: row for row in rows_b}
@@ -460,6 +537,12 @@ def _build_parser() -> argparse.ArgumentParser:
     collapse.add_argument("--top", type=int, default=10)
     collapse.add_argument("--output-dir", default="outputs/caption_analysis")
     collapse.set_defaults(handler=_cmd_collapse)
+
+    colours = commands.add_parser("colours", help="colour hallucination report for prediction files")
+    colours.add_argument("predictions", nargs="+")
+    colours.add_argument("--consensus", type=int, default=3)
+    colours.add_argument("--output-dir", default="outputs/caption_analysis")
+    colours.set_defaults(handler=_cmd_colours)
 
     bootstrap = commands.add_parser("bootstrap", help="paired bootstrap between two prediction files")
     bootstrap.add_argument("a")
