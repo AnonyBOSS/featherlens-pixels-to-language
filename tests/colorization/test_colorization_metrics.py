@@ -328,7 +328,7 @@ def test_zero_chroma_baseline_scores_gray_input(data, tmp_path, capsys, monkeypa
     psnr = report["metrics"]["content_psnr"]["mean"]
     assert math.isfinite(psnr) and psnr < 40  # saturated blue targets are far from gray
     with pytest.raises(ValueError, match="unknown baseline"):
-        cm.run_colorization_baseline("eccv16", source=source, manifest_rows=rows)
+        cm.run_colorization_baseline("eccv17", source=source, manifest_rows=rows)
 
     monkeypatch.setattr(cm, "load_cub_split", lambda name: source)
     monkeypatch.setattr(cm, "load_classification_manifest", lambda path: rows)
@@ -338,6 +338,34 @@ def test_zero_chroma_baseline_scores_gray_input(data, tmp_path, capsys, monkeypa
     printed = json.loads(capsys.readouterr().out)
     saved = json.loads((out / "colorization_val_zero-chroma_metrics.json").read_text())
     assert printed["metrics"] == saved["metrics"]
+
+
+@pytest.mark.parametrize("name", ["eccv16", "siggraph17"])
+def test_published_colorizers_run_through_the_same_protocol(name, data, monkeypatch):
+    from src.evaluation.published_colorizers import PublishedColorizer
+
+    source, rows = data()
+    torch.manual_seed(0)
+    model = PublishedColorizer(name, pretrained=False)
+    monkeypatch.setitem(cm.BASELINES, name, lambda: model)
+    report = cm.run_colorization_baseline(name, source=source, manifest_rows=rows,
+                                          batch_size=2, device="cpu", save_images=False)
+    assert report["baseline"] == name and report["num_samples"] == 3
+    assert math.isfinite(report["metrics"]["content_psnr"]["mean"])
+    assert "full_psnr" in report["metrics"]
+
+
+def test_published_colorizer_architectures_match_the_release_layout():
+    from src.evaluation.published_colorizers import ECCV16Generator, PublishedColorizer, SIGGRAPH17Generator
+
+    # Parameter counts of the authors' released checkpoints (strict state_dict load checked offline).
+    assert sum(p.numel() for p in ECCV16Generator().parameters()) == 32_236_011
+    assert sum(p.numel() for p in SIGGRAPH17Generator().parameters()) == 34_187_027
+    eccv = PublishedColorizer("eccv16", pretrained=False)
+    ab = eccv(None, torch.rand(2, 1, 224, 224))
+    assert ab.shape == (2, 2, 224, 224) and float(ab.abs().max()) < 1.0
+    with pytest.raises(ValueError, match="unknown published colorizer"):
+        PublishedColorizer("pix2pix", pretrained=False)
 
 
 def test_cli_requires_checkpoint_or_baseline(capsys):

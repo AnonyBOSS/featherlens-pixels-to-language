@@ -468,7 +468,18 @@ class ZeroChromaBaseline(torch.nn.Module):
         return l_norm.new_zeros((l_norm.shape[0], 2, *l_norm.shape[-2:]))
 
 
-BASELINES = {"zero-chroma": ZeroChromaBaseline}
+def _published(name: str):
+    def build() -> torch.nn.Module:
+        from src.evaluation.published_colorizers import PublishedColorizer
+
+        return PublishedColorizer(name)
+    return build
+
+
+# zero-chroma is the trivial floor; eccv16 / siggraph17 are the published colorizers of
+# Zhang et al. (weights downloaded once from the authors' release), plan section 5.1.
+BASELINES = {"zero-chroma": ZeroChromaBaseline, "eccv16": _published("eccv16"),
+             "siggraph17": _published("siggraph17")}
 
 
 def run_colorization_baseline(
