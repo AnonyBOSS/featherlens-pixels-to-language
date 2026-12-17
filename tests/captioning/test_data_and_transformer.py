@@ -1,10 +1,13 @@
 """Offline tests for Task 3 caption data and the Transformer decoder."""
+import argparse
 import hashlib
+import importlib
 import json
 import math
 from pathlib import Path
 import random
 
+from PIL import Image
 import pytest
 import torch
 from torch.utils.data import DataLoader
@@ -30,7 +33,11 @@ from src.data.captioning import (
     tokenize_caption,
     validate_spatial_cache,
 )
+from src import cli, cli_tasks
+from src.cli_tasks import caption as caption_cli
 from src.data.source import ImageRecord, SourceSpec, parse_captions
+from src.data.transforms import classification_transform
+from src.evaluation.caption_metrics import evaluate_captions, sentence_rouge_l
 from src.models.caption_transformer import CaptionTransformerConfig, CaptionTransformerDecoder
 from src.models.contracts import BaseCaptionDecoder, DummyCaptionDecoder, make_dummy_spatial_cache
 from src.training import caption_trainer
@@ -890,6 +897,21 @@ def test_checkpoint_round_trip_rebuilds_the_same_decoder(tmp_path):
     torch.testing.assert_close(loaded(feats, tokens), decoder(feats, tokens))
 
 
+def test_checkpoint_saved_before_run_settings_existed_still_loads(tmp_path):
+    path, _, decoder = saved_checkpoint(tmp_path)
+    strip_run_config(path)
+    loaded, vocabulary, payload = load_caption_checkpoint(path)
+    assert payload["run_config"] is None and loaded.config == decoder.config and vocabulary == VOCAB
+
+
+def strip_run_config(path):
+    """Rewrite a checkpoint as the first trainer version saved it, without ``run_config``."""
+    payload = torch.load(path, weights_only=True)
+    del payload["run_config"]
+    torch.save(payload, path)
+    path.with_name(path.name + ".sha256").write_text(hashlib.sha256(path.read_bytes()).hexdigest(), encoding="ascii")
+
+
 def resume_parts(decoder):
     optimizer = torch.optim.AdamW(decoder.parameters(), lr=1e-3)
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda step: 1.0 / (step + 1))
@@ -1322,3 +1344,240 @@ def test_config_file_rejects_exponent_numbers_that_yaml_reads_as_text(tmp_path):
     path.write_text(text.replace("learning_rate: 0.0003", "learning_rate: 3e-4"), encoding="utf-8")
     with pytest.raises(ValueError, match="training: learning_rate must be a finite number"):
         load_caption_run_config(path)
+
+
+# --- CLI handler ---------------------------------------------------------------------
+
+
+@pytest.fixture
+def caption_env(tmp_path, monkeypatch):
+    """Tiny on-disk caches, a small-model YAML and a caption source that downloads nothing."""
+    torch.manual_seed(5)
+    caches = {
+        partition: make_dummy_spatial_cache(num_images=count, size=224, split=partition)
+        for partition, count in (("train", 6), ("val", 3), ("test", 2))
+    }
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    for partition, cache in caches.items():
+        torch.save(cache, cache_dir / f"spatial_{partition}_224.pt")
+
+    def change(raw):
+        raw["data"].update(cache_dir=str(cache_dir), cache_sha256={"train": None, "val": None, "test": None})
+        raw["model"].update(d_model=32, nhead=4, num_layers=2, dim_feedforward=64, dropout=0.1)
+        raw["training"].update(epochs=2, batch_size=4, learning_rate=0.003, warmup_epochs=0.5, num_workers=0)
+        raw["output_dir"] = str(tmp_path / "run")
+
+    config = write_config(tmp_path, change)
+    loaded = []
+
+    def fake_captions(prepared_dir, partition):
+        loaded.append((Path(prepared_dir), partition))
+        raw = cache_captions(caches[partition], partition)  # cleaned like the real loader does
+        return SplitCaptions(partition, {key: tuple(map(clean_caption, texts)) for key, texts in raw.captions.items()})
+
+    monkeypatch.setattr(caption_cli, "load_split_captions", fake_captions)
+    cli_tasks.register_task("caption", caption_cli.CaptionTask(), overwrite=True)
+    return argparse.Namespace(config=config, run=tmp_path / "run", cache_dir=cache_dir, loaded=loaded, tmp=tmp_path)
+
+
+def run_cli(capsys, *argv):
+    code = cli.main([str(arg) for arg in argv])
+    captured = capsys.readouterr()
+    return code, captured.out.strip().splitlines(), captured.err
+
+
+def train_cli(env, capsys, *extra):
+    return run_cli(capsys, "train", "--task", "caption", "--config", env.config,
+                   "--tracking", "json", "--device", "cpu", *extra)
+
+
+def read_jsonl(path):
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def test_caption_module_registers_its_task(monkeypatch):
+    monkeypatch.setattr(cli_tasks, "_REGISTRY", {})
+    module = importlib.reload(caption_cli)
+    assert cli_tasks.list_tasks() == ["caption"]
+    assert type(cli_tasks.get_task("caption")).__name__ == "CaptionTask" and module.CaptionTask.name == "caption"
+
+
+def test_cli_trains_a_caption_model_from_the_yaml(caption_env, capsys):
+    code, out, err = train_cli(caption_env, capsys)
+
+    assert code == 0, err
+    assert [line.split(":")[0] for line in out[:-1]] == ["epoch 1", "epoch 2"]
+    summary = json.loads(out[-1])
+    assert summary["stop_reason"] == "completed" and summary["epochs_completed"] == 2
+    assert sorted(path.name for path in caption_env.run.glob("*.pt")) == ["best.pt", "last.pt"]
+    assert caption_env.loaded == [(Path("preparation"), "train"), (Path("preparation"), "val")]
+
+    decoder, vocabulary, payload = load_caption_checkpoint(caption_env.run / "best.pt")
+    assert payload["decoder"]["config"]["d_model"] == 32 and decoder.config.vocab_size == len(vocabulary)
+    assert load_caption_vocabulary(caption_env.run / "vocab.json", expected_sha256=payload["vocabulary_sha256"]) == vocabulary
+    run_config = payload["run_config"]
+    assert run_config["cache_dir"] == str(caption_env.cache_dir) and run_config["beam_size"] == 3
+    assert run_config["training"] == payload["training_config"]
+
+
+def test_cli_training_is_reproducible_and_resumes_instead_of_overwriting(caption_env, capsys):
+    _, first, _ = train_cli(caption_env, capsys)
+    _, again, _ = train_cli(caption_env, capsys, "--run-dir", caption_env.tmp / "again")
+    assert losses(json.loads(first[-1])["history"]) == losses(json.loads(again[-1])["history"])
+
+    code, _, err = train_cli(caption_env, capsys)
+    assert code == 1 and "resume" in err
+    code, out, _ = train_cli(caption_env, capsys, "--resume")
+    assert code == 0 and json.loads(out[-1])["epochs_completed"] == 2  # already finished
+
+
+def test_cli_evaluates_a_caption_checkpoint(caption_env, capsys):
+    train_cli(caption_env, capsys)
+    best = caption_env.run / "best.pt"
+    output_dir = caption_env.tmp / "eval"
+
+    code, out, err = run_cli(capsys, "evaluate", "--task", "caption", "--checkpoint", best,
+                             "--partition", "val", "--beam-size", "2", "--output-dir", output_dir)
+    assert code == 0, err
+    summary = json.loads(out[-1])
+    assert summary["split"] == "val" and summary["num_images"] == 3 and math.isfinite(summary["loss"])
+    assert summary["decoding"] == {"beam_size": 2, "max_len": 36, "length_penalty": 0.7, "no_repeat_ngram": 3}
+    assert summary["checkpoint_sha256"] == hashlib.sha256(best.read_bytes()).hexdigest()
+
+    metrics = json.loads((output_dir / "captions_val_beam2_metrics.json").read_text(encoding="utf-8"))
+    rows = read_jsonl(output_dir / "captions_val_beam2_predictions.jsonl")
+    assert [row["source_row"] for row in rows] == [1, 2, 3]
+    assert all(isinstance(row["hypothesis"], str) and row["hypothesis"] for row in rows)
+    assert rows[0]["references"] == ["a red bird", "a small red bird bird"]
+    assert (rows[0]["partition"], rows[0]["beam_size"], rows[0]["length_penalty"]) == ("val", 2, 0.7)
+    assert rows[0]["rouge_l"] == sentence_rouge_l(rows[0]["hypothesis"], rows[0]["references"])["rouge_l"]
+    expected = evaluate_captions([row["hypothesis"] for row in rows], [row["references"] for row in rows])
+    assert {key: metrics[key] for key in expected} == expected and {"bleu_1", "bleu_4", "rouge_l"} <= set(expected)
+    assert set(summary) - set(metrics) == {"metrics_path", "predictions_path"}
+    assert all(summary[key] == value for key, value in metrics.items())
+
+    code, out, _ = run_cli(capsys, "evaluate", "--task", "caption", "--checkpoint", best, "--partition", "val")
+    assert code == 0 and json.loads(out[-1])["decoding"]["beam_size"] == 3  # from the YAML
+    assert (caption_env.run / "captions_val_beam3_metrics.json").is_file()  # saved beside the checkpoint
+
+
+def test_cli_caption_evaluation_opens_test_only_with_explicit_opt_in(caption_env, capsys):
+    train_cli(caption_env, capsys)
+    best = caption_env.run / "best.pt"
+
+    code, _, err = run_cli(capsys, "evaluate", "--task", "caption", "--checkpoint", best, "--partition", "test")
+    assert code == 1 and "--allow-official-test" in err
+    with pytest.raises(ValueError, match="--allow-official-test"):
+        caption_cli.CaptionTask().evaluate(argparse.Namespace(split="test", allow_official_test=False))
+
+    code, out, err = run_cli(capsys, "evaluate", "--task", "caption", "--checkpoint", best,
+                             "--partition", "test", "--allow-official-test")
+    assert code == 0, err
+    assert json.loads(out[-1])["split"] == "test" and json.loads(out[-1])["num_images"] == 2
+
+
+def test_cli_predict_captions_a_new_image_like_evaluation_does(caption_env, capsys, monkeypatch):
+    train_cli(caption_env, capsys)
+    best = caption_env.run / "best.pt"
+    run_cli(capsys, "evaluate", "--task", "caption", "--checkpoint", best, "--partition", "val", "--beam-size", "2")
+    evaluated = read_jsonl(caption_env.run / "captions_val_beam2_predictions.jsonl")
+
+    image_path = caption_env.tmp / "bird.png"
+    image = Image.new("RGB", (90, 50), (200, 30, 30))  # not square, so the fit padding matters
+    image.save(image_path)
+    encoder_path = caption_env.tmp / "tiny.pt"
+    encoder_path.touch()
+    monkeypatch.setattr(caption_cli, "ENCODER_CHECKPOINT", encoder_path)
+    cached = torch.load(caption_env.cache_dir / "spatial_val_224.pt", weights_only=True)["features"]
+    calls = []
+
+    class FakeBackbone:
+        """Stands in for tiny.pt: returns the first cached val image's features."""
+
+        def __init__(self, checkpoint_path, *, device, expected_sha256):
+            calls.append((checkpoint_path, expected_sha256))
+
+        def forward_spatial_tokens(self, pixels):
+            calls.append(pixels)
+            return cached[:1].float()
+
+    monkeypatch.setattr(caption_cli, "ConvNeXtBackbone", FakeBackbone)
+    code, out, err = run_cli(capsys, "predict", "--task", "caption", "--checkpoint", best,
+                             "--image", image_path, "--beam-size", "2", "--device", "cpu")
+
+    assert code == 0, err
+    result = json.loads(out[-1])
+    assert result["caption"] == evaluated[0]["hypothesis"] and result["decoder"] == "transformer"
+    assert result["decoding"] == {"beam_size": 2, "max_len": 36, "length_penalty": 0.7, "no_repeat_ngram": 3}
+    assert calls[0] == (encoder_path, caption_cli.ENCODER_SHA256)
+    expected = classification_transform(training=False, image_size=224, geometry="fit")(image)
+    assert torch.equal(calls[1], expected.unsqueeze(0))  # the preprocessing the caches were exported with
+
+
+def test_cli_predict_accepts_only_the_pinned_encoder(caption_env, capsys, monkeypatch):
+    train_cli(caption_env, capsys)
+    image_path = caption_env.tmp / "bird.png"
+    Image.new("RGB", (64, 64)).save(image_path)
+    encoder_path = caption_env.tmp / "encoder" / "tiny.pt"
+    monkeypatch.setattr(caption_cli, "ENCODER_CHECKPOINT", encoder_path)
+    command = ("predict", "--task", "caption", "--checkpoint", caption_env.run / "best.pt",
+               "--image", image_path, "--device", "cpu")
+
+    code, _, err = run_cli(capsys, *command)
+    assert code == 1 and "put tiny.pt and tiny.pt.sha256 in" in err
+
+    encoder_path.parent.mkdir()
+    encoder_path.write_bytes(b"another encoder")  # intact, but not the one behind the caches
+    digest = hashlib.sha256(b"another encoder").hexdigest()
+    encoder_path.with_name("tiny.pt.sha256").write_text(digest, encoding="ascii")
+    code, _, err = run_cli(capsys, *command)
+    assert code == 1 and "SHA256 integrity mismatch" in err
+
+
+def test_cli_caption_errors_are_reported_not_raised(caption_env, capsys, tmp_path):
+    raw = yaml.safe_load(caption_env.config.read_text(encoding="utf-8"))
+    raw["data"]["cache_sha256"]["train"] = "0" * 64
+    bad_hash = tmp_path / "bad_hash.yaml"
+    bad_hash.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    code, _, err = run_cli(capsys, "train", "--task", "caption", "--config", bad_hash, "--tracking", "json")
+    assert code == 1 and "SHA-256" in err
+
+    code, _, err = train_cli(caption_env, capsys, "--initial-checkpoint", "weights.pt")
+    assert code == 1 and "--resume" in err
+    code, _, err = run_cli(capsys, "predict", "--task", "caption", "--image", "bird.jpg")
+    assert code == 1 and "--checkpoint" in err
+    code, _, err = run_cli(capsys, "predict", "--task", "caption", "--checkpoint", "best.pt",
+                           "--image", "bird.jpg", "--output", "caption.png")
+    assert code == 1 and "--output" in err
+
+
+def test_cli_evaluates_a_checkpoint_without_run_settings_using_the_decoder_yaml(caption_env, capsys, monkeypatch):
+    train_cli(caption_env, capsys)
+    best = caption_env.run / "best.pt"
+    command = ("evaluate", "--task", "caption", "--checkpoint", best, "--partition", "val")
+    _, out, _ = run_cli(capsys, *command)
+    expected = json.loads(out[-1])
+
+    strip_run_config(best)
+    config_dir = caption_env.tmp / "configs"
+    config_dir.mkdir()
+    (config_dir / "caption_transformer.yaml").write_bytes(caption_env.config.read_bytes())
+    monkeypatch.setattr(caption_cli, "CONFIG_DIR", config_dir)
+    code, out, err = run_cli(capsys, *command)
+
+    assert code == 0, err
+    assert "no run settings" in err and "caption_transformer.yaml" in err
+    result = json.loads(out[-1])
+    assert result.pop("checkpoint_sha256") != expected.pop("checkpoint_sha256")
+    assert result == expected
+
+
+def test_decoder_yamls_share_the_settings_used_for_old_checkpoints():
+    """The LSTM variants differ in model and training only, so either YAML fits a checkpoint of both."""
+    configs = [load_caption_run_config(TRANSFORMER_CONFIG.parent / f"caption_{name}.yaml").to_dict()
+               for name in ("transformer", "lstm", "lstm_tuned")]
+    for config in configs:
+        for key in ("decoder", "model", "training", "output_dir"):
+            del config[key]
+    assert configs[0] == configs[1] == configs[2]
