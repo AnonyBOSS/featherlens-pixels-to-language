@@ -73,7 +73,7 @@ from src.data.transforms import classification_transform
 from src.models.scratch import ScratchConfig, create_scratch_model
 from src.training.trainer import TrainingConfig, train_classification
 
-rows = load_classification_manifest(Path("outputs/preparation"))
+rows = load_classification_manifest(Path("preparation"))
 source = load_cub_split("train")
 datasets = {part: CubClassificationDataset(source, rows, partition=part,
             transform=classification_transform(training=(part == "train")))
@@ -169,3 +169,32 @@ cannot be passed to pretrained recovery or bundle loaders, and scratch training
 rejects both recovery flags. Scratch training does not enable MLflow tracking.
 No real training, GPU validation, or official test evaluation is implied by the
 offline integration checks.
+
+## M2 Regularized Scratch CNN (2026-12-17)
+
+The M1 Scratch CNN baseline (`150` epochs, Adam `lr=0.001`, standard
+augmentation) reached `50.67%` validation Top-1 and `47.15%` official test Top-1
+(`46.88%` Macro-F1) with the `2,875,368`-parameter `ScratchClassifier`
+(`relu`, `head_dropout=0.4`).
+
+On `feat/m2-scratch-regularization`, `configs/cls.yaml` upgrades the training
+recipe for the same `2,875,368`-parameter architecture without pretraining:
+
+- `HybridBirdTrainTransform` (`augment_mode: "hybrid_bird"`) with a `20`-epoch
+  late cooldown (`strong=False`, Mixup/CutMix disabled) across `300` epochs
+  (`batch_size: 64`, `prepared_dir: "preparation"`).
+- Nesterov SGD (`lr=0.05`, `weight_decay=0.0005` decoupled from BatchNorm and
+  bias parameters), `label_smoothing=0.1`, `10`-epoch warmup + cosine schedule
+  (`min_lr_ratio=0.0002`), Mixup/CutMix (`p=0.8`, `0.4` / `1.0`), and EMA
+  (`decay=0.995`) evaluated alongside raw model weights each epoch.
+
+Locked single official test evaluation (best checkpoint selected at epoch `283`,
+`RAW` weights; `model.pt` SHA-256
+`f8216c2e4ad5e3b55c4c32076ac528648af6f8fdf1ef49685afa408f3ec87edd`):
+
+- **Train (`4,794`):** `100.0000%` Top-1, `100.0000%` Macro-F1, `0.1156` loss
+- **Validation (`1,200`):** `64.0833%` (`769/1,200`) Top-1, `63.6635%` Macro-F1,
+  `1.7392` loss (`+13.42 pp` over M1 `50.67%`)
+- **Official Test (`5,794`):** `62.9617%` (`3,648/5,794`) Top-1, `63.5095%`
+  Macro-P, `63.1721%` Macro-R, `62.8232%` Macro-F1, `1.7409` loss (`+15.81 pp`
+  Top-1 / `+15.94 pp` Macro-F1 over M1 `47.15%` / `46.88%`)

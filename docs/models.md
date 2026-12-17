@@ -4,7 +4,7 @@ FeatherLens includes three classification tracks on the `4,794 / 1,200 / 5,794` 
 
 1. **ConvNeXt-Tiny + ConvNeXt-V2 Base ensemble** (main classifier — `src/models/pretrained.py`, `src/training/`, `src/evaluation/`)
 2. **iNaturalist2021 ResNet-50** (`src/resnet50/`, `configs/resnet50/`)
-3. **Scratch CNN** — see [`docs/classification_training_progress.md`](classification_training_progress.md) (`configs/cls.yaml`, `bin/{train,tune,test}`).
+3. **Scratch CNN** (`62.96%` test Top-1, [details below](#scratch-cnn-6296-test-top-1)) — see also [`docs/classification_training_progress.md`](classification_training_progress.md) (`configs/cls.yaml`, `bin/{train,tune,test}`).
 
 ---
 
@@ -123,6 +123,26 @@ The grid vs. random search study tuned LDA shrinkage in `[0.03, 0.95]` (`8` tria
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Grid | 8 | 0.049147 | 87.9167% | 87.8934% | 12.80s |
 | Random | 8 | 0.435032 | 87.9167% | 87.8052% | 11.87s |
+
+---
+
+## Scratch CNN (62.96% Test Top-1)
+
+`ScratchClassifier` (`src/models/scratch.py`, `2,875,368` parameters, `relu`, `head_dropout=0.4`) trained strictly from random Kaiming initialization with no pretraining (`configs/cls.yaml`, `src/training/scratch_trainer.py`, `HybridBirdTrainTransform`).
+
+### Measured results: M1 Baseline vs. M2 Regularized Upgrade
+
+| Variant | Split | Images | Top-1 | Macro precision | Macro recall | Macro F1 | Loss |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **M1 Baseline** (150 ep, Adam) | Validation | 1,200 | 50.67% | 54.47% | 50.67% | 50.43% | 2.1535 |
+| **M1 Baseline** (150 ep, Adam) | Official test | 5,794 | 47.15% | 47.87% | 47.29% | 46.88% | 2.1505 |
+| **M2 Regularized** (ep 283 `RAW`) | Train | 4,794 | 100.00% | 100.00% | 100.00% | 100.00% | 0.1156 |
+| **M2 Regularized** (ep 283 `RAW`) | Validation | 1,200 | **64.08%** | 66.64% | 64.08% | 63.66% | 1.7392 |
+| **M2 Regularized** (ep 283 `RAW`) | Official test | 5,794 | **62.96%** | 63.51% | 63.17% | **62.82%** | 1.7409 |
+
+- **Exact M2 measurements (epoch `283` `RAW`):** validation `64.0833%` (`769/1,200`) Top-1 / `63.6635%` Macro-F1 / `1.7392` loss (`+13.42 pp` over M1 `50.6667%`); official test `62.9617%` (`3,648/5,794`) Top-1 / `63.5095%` Macro-P / `63.1721%` Macro-R / `62.8232%` Macro-F1 / `1.7409` loss (`+15.81 pp` Top-1 and `+15.94 pp` Macro-F1 over M1 `47.1522%` / `46.8816%`).
+- **M2 Regularized Recipe (`configs/cls.yaml`):** `300` epochs, SGD + Nesterov (`lr=0.05`, `momentum=0.9`, `weight_decay=0.0005` decoupled from BatchNorm and bias parameters), `label_smoothing=0.1`, `10`-epoch linear warmup + cosine decay (`min_lr_ratio=0.0002`), `HybridBirdTrainTransform` (`RandomResizedCrop`/affine/flip/color jitter/random erasing), Mixup (`alpha=0.4`) + CutMix (`alpha=1.0`) at `p=0.8`, EMA (`decay=0.995`) tracked alongside raw weights, and a `20`-epoch clean cooldown (`strong=False`, Mixup/CutMix disabled).
+- **Verified artifact:** `model.pt` SHA-256 `f8216c2e4ad5e3b55c4c32076ac528648af6f8fdf1ef49685afa408f3ec87edd`.
 
 ---
 
