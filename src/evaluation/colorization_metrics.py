@@ -457,9 +457,52 @@ def run_colorization_evaluation(
     )
 
 
+class ZeroChromaBaseline(torch.nn.Module):
+    """Predicts ab = 0 everywhere: the grayscale input itself, used as a benchmark floor.
+
+    Any colorizer worth training must beat this on PSNR/MAE/SSIM over the same rows,
+    because it already reproduces the lightness channel exactly.
+    """
+
+    def forward(self, encoder_input: torch.Tensor, l_norm: torch.Tensor) -> torch.Tensor:
+        return l_norm.new_zeros((l_norm.shape[0], 2, *l_norm.shape[-2:]))
+
+
+BASELINES = {"zero-chroma": ZeroChromaBaseline}
+
+
+def run_colorization_baseline(
+    baseline, prepared_dir="preparation", *, split="val", batch_size=8, num_workers=0,
+    device="auto", image_size=224, max_samples=None, save_images=True, output_dir=None,
+    allow_official_test=False, source=None, manifest_rows=None,
+) -> dict[str, Any]:
+    """Score a reference colorizer with exactly the protocol used for trained checkpoints."""
+    if baseline not in BASELINES:
+        raise ValueError(f"unknown baseline {baseline!r}; choose from {sorted(BASELINES)}")
+    _guard(split, allow_official_test, max_samples)
+    config = ColorizationEvalConfig(split, batch_size, num_workers, device, image_size,
+                                    max_samples, save_images)
+    report = evaluate_colorization_model(
+        BASELINES[baseline](), ColorizationTrainConfig(), prepared_dir, config=config,
+        output_dir=None, allow_official_test=allow_official_test,
+        checkpoint_metadata={"baseline": baseline}, source=source, manifest_rows=manifest_rows,
+    )
+    report["baseline"] = baseline
+    if output_dir is not None:
+        output = Path(output_dir)
+        output.mkdir(parents=True, exist_ok=True)
+        path = output / f"colorization_{split}_{baseline}_metrics.json"
+        with path.open("x", encoding="utf-8") as stream:
+            stream.write(json.dumps(report, indent=2, allow_nan=False) + "\n")
+    return report
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--checkpoint", dest="checkpoint_path", type=Path, required=True)
+    model = parser.add_mutually_exclusive_group(required=True)
+    model.add_argument("--checkpoint", dest="checkpoint_path", type=Path)
+    model.add_argument("--baseline", choices=sorted(BASELINES),
+                       help="Score a reference colorizer instead of a trained checkpoint")
     parser.add_argument("--prepared-dir", type=Path, default=Path("preparation"))
     parser.add_argument("--split", "--partition", choices=_SPLITS, default="val")
     parser.add_argument("--output-dir", type=Path)
@@ -470,8 +513,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--no-save-images", dest="save_images", action="store_false")
     parser.add_argument("--allow-official-test", action="store_true")
     args = parser.parse_args(argv)
+    options = vars(args)
+    baseline = options.pop("baseline")
+    checkpoint_path = options.pop("checkpoint_path")
     try:
-        report = run_colorization_evaluation(**vars(args))
+        if baseline is not None:
+            report = run_colorization_baseline(baseline, **options)
+        else:
+            report = run_colorization_evaluation(checkpoint_path, **options)
     except ValueError as error:
         parser.error(str(error))
     print(json.dumps(report, indent=2, allow_nan=False))

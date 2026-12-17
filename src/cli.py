@@ -99,17 +99,29 @@ def _dispatch_registered_task(args: argparse.Namespace, action: str) -> int:
     return 0 if result is None else int(result)
 
 
+def _apply_path_overrides(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
+    """Let --prepared-dir and --run-dir override a scratch YAML config's paths."""
+    cfg = dict(cfg)
+    prepared_dir = getattr(args, "prepared_dir", None)
+    if prepared_dir is not None:
+        cfg["data"] = {**(cfg.get("data") or {}), "prepared_dir": str(prepared_dir)}
+    run_dir = getattr(args, "run_dir", None)
+    if run_dir is not None:
+        cfg["output_dir"] = str(run_dir)
+    return cfg
+
+
 def _cmd_train(args: argparse.Namespace) -> int:
     config_path = Path(args.config)
-    # If run_dir, prepared_dir or JSON config is supplied, route to pretrained experiment runner
-    if (getattr(args, "run_dir", None) is not None
-            or getattr(args, "prepared_dir", None) is not None or config_path.suffix == ".json"):
+    # JSON configs drive the pretrained experiment runner; YAML configs drive the scratch
+    # baseline. --prepared-dir/--run-dir/--device override either kind of config.
+    if config_path.suffix.lower() == ".json":
         from src.training.data import _failure
         try:
             from src.training.experiment import run_training
             config = json.loads(config_path.read_text(encoding="utf-8"))
             device = getattr(args, "device", None) or "cuda"
-            prepared_dir = getattr(args, "prepared_dir", None) or Path("outputs/preparation")
+            prepared_dir = getattr(args, "prepared_dir", None) or Path("preparation")
             run_dir = getattr(args, "run_dir", None) or Path("outputs/classification_run")
             initial_checkpoint = getattr(args, "initial_checkpoint", None)
             options = ({"initial_checkpoint": initial_checkpoint} if initial_checkpoint is not None else {})
@@ -138,7 +150,7 @@ def _cmd_train(args: argparse.Namespace) -> int:
 
     # Otherwise execute scratch baseline training workflow
     print(f"Loading configuration from {args.config}...")
-    cfg = _load_yaml_config(args.config)
+    cfg = _apply_path_overrides(_load_yaml_config(args.config), args)
     output_dir = Path(cfg.get("output_dir", "outputs/classification_run"))
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -222,12 +234,22 @@ def _cmd_train(args: argparse.Namespace) -> int:
 
     plot_confusion_summary(val_matrix, output_dir / "confusion_matrix.png", class_names=source.class_names)
     print(f"Saved confusion matrix analysis to {output_dir / 'confusion_matrix.png'}")
+
+    if getattr(args, "tracking", "mlflow") == "mlflow":
+        from src.training.scratch_tracking import log_scratch_training
+        run_id = log_scratch_training(
+            output_dir, model_config=model_config, train_config=train_config,
+            reports=result.reports, final_metrics=metrics,
+            artifacts=(output_dir / "metrics.json", curves_path, output_dir / "confusion_matrix.png"),
+            run_name=cfg.get("experiment", {}).get("name") if isinstance(cfg.get("experiment"), dict) else None,
+        )
+        print(f"Logged MLflow run {run_id} to {output_dir / 'mlruns'}")
     return 0
 
 
 def _cmd_tune(args: argparse.Namespace) -> None:
     print(f"Loading tuning configuration from {args.config}...")
-    cfg = _load_yaml_config(args.config)
+    cfg = _apply_path_overrides(_load_yaml_config(args.config), args)
     output_dir = Path(cfg.get("output_dir", "outputs/classification_run")) / "tuning"
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -244,7 +266,7 @@ def _cmd_tune(args: argparse.Namespace) -> None:
         },
     )
 
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = getattr(args, "device", None) or ("cuda" if torch.cuda.is_available() else "cpu")
     print(f"\n--- Running Grid Search ({epochs_per_trial} epochs/trial) ---")
     grid_res = grid_search(param_grid, loaders, epochs=epochs_per_trial, device=device)
     print(f"Grid Search Done! Best Val Acc: {grid_res.best_trial.best_val_accuracy:.2%} in {grid_res.total_time_seconds:.1f}s")
@@ -260,6 +282,11 @@ def _cmd_tune(args: argparse.Namespace) -> None:
     plot_tuning_comparison(comparison, output_dir / "tuning_comparison.png")
     print(f"\nSaved tuning comparison plot to {output_dir / 'tuning_comparison.png'}")
     print(json.dumps(comparison, indent=2))
+
+    if getattr(args, "tracking", "mlflow") == "mlflow":
+        from src.training.scratch_tracking import log_tuning
+        run_ids = log_tuning(output_dir, (grid_res, rand_res), epochs_per_trial=epochs_per_trial)
+        print(f"Logged {len(run_ids)} tuning trials to MLflow at {output_dir / 'mlruns'}")
 
 
 def _cmd_gradcam(args: argparse.Namespace) -> None:
@@ -453,6 +480,10 @@ def main(argv=None) -> int:
     tune = commands.add_parser("tune", help="Run scratch Grid Search and Random Search")
     tune.add_argument("--task", default="classification", choices=["classification"])
     tune.add_argument("--config", default="configs/cls.yaml")
+    tune.add_argument("--prepared-dir", type=Path)
+    tune.add_argument("--run-dir", type=Path, help="Overrides output_dir; results go to RUN_DIR/tuning")
+    tune.add_argument("--device")
+    tune.add_argument("--tracking", choices=["mlflow", "json"], default="mlflow")
 
     export = commands.add_parser("export-classifier", help="Package trained Tiny and scaled Base for offline inference")
     export.add_argument("--tiny-checkpoint", type=Path, required=True)

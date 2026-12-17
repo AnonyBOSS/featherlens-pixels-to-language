@@ -2,6 +2,7 @@
 from dataclasses import asdict
 import hashlib
 import json
+import math
 from pathlib import Path
 
 import numpy as np
@@ -316,3 +317,31 @@ def test_cli_exports(checkpoint, data, tmp_path, capsys, monkeypatch, command):
                 assert image.format == "PNG" and image.mode == "RGB" and image.size == (224, 224)
                 if kind == "target":
                     assert image.getpixel((112, 112)) == (20, 80 * row["source_row"], 240)
+
+
+def test_zero_chroma_baseline_scores_gray_input(data, tmp_path, capsys, monkeypatch):
+    source, rows = data()
+    report = cm.run_colorization_baseline("zero-chroma", source=source, manifest_rows=rows,
+                                          batch_size=2, device="cpu", save_images=False)
+    assert report["baseline"] == "zero-chroma" and report["num_samples"] == 3
+    assert report["provenance"]["baseline"] == "zero-chroma"
+    psnr = report["metrics"]["content_psnr"]["mean"]
+    assert math.isfinite(psnr) and psnr < 40  # saturated blue targets are far from gray
+    with pytest.raises(ValueError, match="unknown baseline"):
+        cm.run_colorization_baseline("eccv16", source=source, manifest_rows=rows)
+
+    monkeypatch.setattr(cm, "load_cub_split", lambda name: source)
+    monkeypatch.setattr(cm, "load_classification_manifest", lambda path: rows)
+    out = tmp_path / "bench"
+    assert cm.main(["--baseline", "zero-chroma", "--device", "cpu", "--output-dir", str(out),
+                    "--no-save-images"]) == 0
+    printed = json.loads(capsys.readouterr().out)
+    saved = json.loads((out / "colorization_val_zero-chroma_metrics.json").read_text())
+    assert printed["metrics"] == saved["metrics"]
+
+
+def test_cli_requires_checkpoint_or_baseline(capsys):
+    with pytest.raises(SystemExit):
+        cm.main(["--device", "cpu"])
+    with pytest.raises(SystemExit):
+        cm.main(["--checkpoint", "x.pt", "--baseline", "zero-chroma"])
