@@ -52,3 +52,9 @@ mise.toml
 /.superpowers/
 # Personal experiment docs (resnet50 training notes)
 docs/resnet50_*.md
+
+# Trained classifier weights come from the team Drive folder, never Git
+classifier/*.pt
+classifier/*.pt.sha256
+classifier/bundle.json
+classifier/bundle.json.sha256
