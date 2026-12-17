@@ -46,17 +46,22 @@ def _load_yaml_config(path: str | Path) -> dict[str, Any]:
 
 def _build_loaders_from_config(config: dict[str, Any]) -> tuple[dict[str, Any], Any]:
     data_cfg = config.get("data", {})
-    prepared_dir = Path(data_cfg.get("prepared_dir", "outputs/classification-v1"))
+    prepared_dir = Path(data_cfg.get("prepared_dir", "preparation"))
     manifest = load_classification_manifest(prepared_dir)
     source = load_cub_split("train")
     strong_augment = bool(data_cfg.get("strong_augment", True))
+    augment_mode = str(data_cfg.get("augment_mode", "default"))
 
     datasets = {
         "train": CubClassificationDataset(
             source,
             manifest,
             partition="train",
-            transform=classification_transform(training=True, strong_augment=strong_augment),
+            transform=classification_transform(
+                training=True,
+                strong_augment=strong_augment,
+                augment_mode=augment_mode,
+            ),
         ),
         "val": CubClassificationDataset(
             source,
@@ -145,6 +150,7 @@ def _cmd_train(args: argparse.Namespace) -> int:
         activation=str(model_cfg_data.get("activation", "relu")),
     )
     train_cfg_data = cfg.get("training", {})
+    warmup_raw = train_cfg_data.get("warmup_epochs")
     train_config = TrainingConfig(
         epochs=int(train_cfg_data.get("epochs", 20)),
         learning_rate=float(train_cfg_data.get("learning_rate", 3e-4)),
@@ -153,6 +159,15 @@ def _cmd_train(args: argparse.Namespace) -> int:
         seed=int(train_cfg_data.get("seed", 42)),
         optimizer=str(train_cfg_data.get("optimizer", "adam")),
         amp=bool(train_cfg_data.get("amp", True)),
+        nesterov=bool(train_cfg_data.get("nesterov", False)),
+        decouple_bn_bias_wd=bool(train_cfg_data.get("decouple_bn_bias_wd", False)),
+        warmup_epochs=None if warmup_raw is None else int(warmup_raw),
+        min_lr_ratio=float(train_cfg_data.get("min_lr_ratio", 0.01)),
+        mixup_cutmix_prob=float(train_cfg_data.get("mixup_cutmix_prob", 0.0)),
+        mixup_alpha=float(train_cfg_data.get("mixup_alpha", 0.4)),
+        cutmix_alpha=float(train_cfg_data.get("cutmix_alpha", 1.0)),
+        ema_decay=float(train_cfg_data.get("ema_decay", 0.0)),
+        cooldown_epochs=int(train_cfg_data.get("cooldown_epochs", 0)),
     )
 
     _seed_everything(train_config.seed)
@@ -300,7 +315,7 @@ def _cmd_evaluate(args: argparse.Namespace) -> None:
 
     split_name = args.split
     data_cfg = cfg.get("data", {})
-    prepared_dir = Path(data_cfg.get("prepared_dir", "outputs/classification-v1"))
+    prepared_dir = Path(data_cfg.get("prepared_dir", "preparation"))
     manifest = load_classification_manifest(prepared_dir)
     source = load_cub_split("test" if split_name == "test" else "train")
 

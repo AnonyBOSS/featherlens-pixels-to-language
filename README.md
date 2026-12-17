@@ -8,9 +8,10 @@ PyTorch project on **CUB-200-2011** exploring fine-grained bird classification f
 | --- | ---: | ---: | ---: | --- |
 | ConvNeXt-Tiny + ConvNeXt-V2 Base ensemble (50/50 prob. avg) | 90.92% | 90.30% | 90.12% | [`docs/models.md`](docs/models.md#1-convnext-ensemble-9030-test-top-1) |
 | iNaturalist2021 ResNet-50 (320px LDA head refit) | 87.92% | 87.54% | 87.62% | [`docs/models.md`](docs/models.md#2-inaturalist-resnet-50-8754-test-top-1) |
-| Scratch CNN baseline & tuning | — | — | — | [`docs/classification_training_progress.md`](docs/classification_training_progress.md) |
+| Scratch CNN (M2 Regularized, `2,875,368` params) | 64.08% | 62.96% | 62.82% | [`docs/models.md`](docs/models.md#scratch-cnn-6296-test-top-1) · [`progress`](docs/classification_training_progress.md) |
 
 Ensemble validation/test metrics are full-split measurements (`1,200` / `5,794`). A separate validation-only horizontal-flip TTA check reached `91.00%`; `94%` was not reached.
+For the Scratch CNN (same `2,875,368`-parameter `ScratchClassifier`), the M1 baseline scored `50.67%` val / `47.15%` test / `46.88%` Macro-F1; M2 regularization (`configs/cls.yaml`) improved validation Top-1 by `+13.42 pp` and official test Top-1 by `+15.81 pp` (`+15.94 pp` Macro-F1).
 
 ## Colorization Results (Pending Merge)
 
