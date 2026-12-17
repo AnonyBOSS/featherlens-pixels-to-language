@@ -444,8 +444,12 @@ def _cmd_colours(args: argparse.Namespace) -> int:
     reports = {}
     for path in map(Path, args.predictions):
         rows = _read_jsonl(path)
-        report = colour_report([row["hypothesis"] for row in rows], [row["references"] for row in rows],
-                               consensus=args.consensus)
+        hyps = [row.get("hypothesis", row.get("caption", row.get("prediction"))) for row in rows]
+        refs = [row.get("references") for row in rows]
+        if not rows or any(not isinstance(h, str) for h in hyps) or any(not r for r in refs):
+            print(f"skipping {path}: rows need a hypothesis and references", file=sys.stderr)
+            continue
+        report = colour_report(hyps, refs, consensus=args.consensus)
         reports[path.stem] = report
         print(f"{path.stem}: {report['hallucination_rate_pct']:.2f}% of colour mentions hallucinated, "
               f"{report['images_with_hallucinated_colour_pct']:.2f}% of images, consensus recall "
