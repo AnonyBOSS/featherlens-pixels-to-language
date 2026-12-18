@@ -32,12 +32,12 @@ python -m src.evaluation.colorization_metrics --baseline zero-chroma --prepared-
 
 ## Captioning Results (Official Test, 5,794 Images)
 
-Decoding settings were picked on val only (`k=3`; the review re-run picked `lp=0.0`). The re-run rows come from the Dec 18 Kaggle re-run in [`docs/models.md`](docs/models.md#review-re-run-kaggle-t4-dec-18); the delivered rows are the checkpoints on the team Drive.
+Decoding settings were picked on val only (`k=3`; the extended ablation sweep picked `lp=0.0`). The sweep rows come from [`docs/models.md`](docs/models.md#extended-ablation-and-baseline-sweep); the delivered rows are the checkpoints on the team Drive.
 
 | Model | Params | Decoding | BLEU-1 | BLEU-4 | ROUGE-L | Unique % |
 | --- | ---: | --- | ---: | ---: | ---: | ---: |
-| Wide Transformer (`configs/caption_transformer_wide.yaml`, re-run, seed 42) | 8,182,712 | `k=3, lp=0.0` | 0.9219 | 0.6862 | 0.7571 | 3.00% |
-| Wide LSTM (Regularized, `configs/caption_lstm_tuned.yaml`, re-run, seed 42) | 4,914,104 | `k=3, lp=0.0` | 0.9205 | 0.6803 | 0.7527 | 3.76% |
+| Wide Transformer (`configs/caption_transformer_wide.yaml`, sweep, seed 42) | 8,182,712 | `k=3, lp=0.0` | 0.9219 | 0.6862 | 0.7571 | 3.00% |
+| Wide LSTM (Regularized, `configs/caption_lstm_tuned.yaml`, sweep, seed 42) | 4,914,104 | `k=3, lp=0.0` | 0.9205 | 0.6803 | 0.7527 | 3.76% |
 | Wide LSTM (Regularized), delivered, GUI default | 4,914,104 | `k=3, lp=0.7` | 0.9207 | 0.6801 | 0.7539 | 3.31% |
 | Transformer (`configs/caption_transformer.yaml`), delivered | 3,883,448 | `k=3, lp=0.7` | 0.9247 | 0.6775 | 0.7526 | 2.74% |
 | Constant caption (best train caption on val) | 0 | — | 0.8987 | 0.6056 | 0.7134 | 0.02% |
@@ -91,7 +91,7 @@ python -m src.cli predict --task colorization --checkpoint outputs/color_run/bes
 # Scratch CNN (YAML config; --prepared-dir / --run-dir override the YAML paths; every run is logged to MLflow)
 python -m src.cli train --config configs/cls.yaml --device cuda
 python -m src.cli tune --config configs/cls.yaml --device cuda
-python -m src.cli predict --checkpoint outputs/classification_run/best_model.pt --image path/to/bird.jpg
+python -m src.cli predict --checkpoint outputs/classification_run/best_model.pt --image path/to/bird.jpg  # Drive weights unpack to outputs/scratch_m2/model.pt
 
 # Graphical interface for all three tasks (see "Graphical Interface" below)
 python -m src.gui
@@ -104,7 +104,7 @@ python -m pytest -q
 ```
 
 Drive prerequisites for Task 3 CLI reproduction:
-- `classifier/tiny.pt` and `classifier/tiny.pt.sha256` (`SHA-256: 98731eaf05477d5b928bb78d8e8e627c5b7c094e6c60ecde8c2c7351cc00409d`) for single-image `python -m src.cli predict --task caption`.
+- `classifier/tiny.pt` and `classifier/tiny.pt.sha256` (`SHA-256: 98731eaf05477d5b928bb78d8e8e627c5b7c094e6c60ecde8c2c7351cc00409d`) for single-image `python -m src.cli predict --task caption` (also available standalone at Drive root as `tiny.pt` + `tiny.pt.sha256`).
 - `outputs/cache/spatial_{train,val,test}_224.pt` (and `.sha256` sidecars / verified YAML digests) for `train --task caption` and `evaluate --task caption`.
 
 ## Trained Weights (Team Drive)
@@ -114,26 +114,27 @@ Model files are too large for Git and live in the team Drive folder linked in th
 | Drive file | Unzip / copy to | Used by |
 | --- | --- | --- |
 | `Team18_ConvNeXt_Tiny_Base_Ensemble.zip` | `featherlens-pretrained/classifier/*` -> `classifier/` | Task 1 ensemble CLI and GUI (`bundle.json`, `tiny.pt`, `base.pt`) |
+| `tiny.pt`, `tiny.pt.sha256` | `classifier/` | Standalone frozen ConvNeXt-Tiny encoder for Tasks 2–3 |
 | `selected_scratch_resnet_224.zip` | `selected_scratch_resnet_224/model.pt` -> `outputs/scratch_m2/model.pt` | Task 1 scratch CNN (GUI `--scratch-checkpoint`) |
 | `selected_resnet50_320.zip` | `selected_resnet50_320/` -> `outputs/resnet50_320/` | Task 1 ResNet-50 comparison |
 | `Task2_Colorization_Weights_For_Loay.zip` | `color_l1_frozen/best.pt` -> `outputs/color_run/best.pt` | Task 2 colorization CLI and GUI (selected L1 frozen run) |
-| `selected_caption_lstm_224.zip` | all files -> `outputs/cap_lstm_tuned/` | Task 3 LSTM captioning CLI and GUI |
-| `selected_caption_transformer_224.zip` | all files -> `outputs/cap_transf/` | Task 3 Transformer captioning |
+| `selected_caption_lstm_224.zip` | all files -> `outputs/cap_lstm_tuned/` | Task 3 delivered Wide LSTM (`lp=0.7` CLI and GUI default) |
+| `selected_caption_transformer_224.zip` | all files -> `outputs/cap_transf/` | Task 3 delivered base Transformer (`lp=0.7`) |
+| `selected_caption_transformer_wide_224.zip` | all files -> `outputs/caption_transformer_wide/` | Task 3 Wide Transformer (`configs/caption_transformer_wide.yaml`, seed 42, `lp=0.0`; `best.pt`, `best.pt.sha256`, `vocab.json`; local `--run-dir` defaults to `outputs/cap_transf_wide/`) |
 | `spatial_{train,val,test}_224.pt` | `outputs/cache/` | Task 3 caption training and evaluation |
 
-`SHA256SUMS.txt` in the same folder lists digests for the feature caches and the caption and scratch zips; the ensemble zip carries its own `SHA256SUMS.json`. Check with `sha256sum -c` (or `Get-FileHash` on Windows) before use.
+`SHA256SUMS.txt` in the same folder lists digests for all Drive archives, feature caches, and `tiny.pt` (+ `tiny.pt.sha256`) (`Team18_ConvNeXt_Tiny_Base_Ensemble.zip` also carries its own internal `SHA256SUMS.json`, and each caption zip includes `best.pt.sha256`). Check with `sha256sum -c` (or `Get-FileHash` on Windows) before use.
 
 ## Graphical Interface
 
-A Gradio app runs every task on one uploaded photo: species classification with a Grad-CAM overlay (ensemble or scratch CNN), colorization of the grayscale version next to the original, and a generated caption. It calls the same inference code as the CLI, so results match.
+A Gradio app runs every task on one uploaded photo: species classification with a Grad-CAM overlay (ensemble or scratch CNN), colorization of the grayscale version next to the original, and image captioning. Both the **Full pipeline** and **Captioning** tabs provide an in-app **Caption model** switcher (`Wide LSTM` / `Wide Transformer`) with the `Length penalty` slider synced automatically (`0.7` for `Wide LSTM`, `0.0` for `Wide Transformer`). All inference calls the shared CLI pipeline so results match.
 
 ```powershell
 pip install -r requirements-gui.txt
-python -m src.gui                       # opens http://127.0.0.1:7860
-python -m src.gui --scratch-checkpoint outputs/scratch_m2/model.pt --device cuda
+python -m src.gui --device cpu          # opens http://127.0.0.1:7860
 ```
 
-Defaults: `classifier/bundle.json` (+ `tiny.pt`, `base.pt`), `outputs/color_run/best.pt`, and `outputs/cap_lstm_tuned/best.pt`. Pass `--bundle`, `--color-checkpoint`, `--caption-checkpoint` or `--encoder-checkpoint` to point at other files. A task whose weights are missing shows a short message instead of failing, and the "Loaded models" panel lists what was found.
+Defaults: `classifier/bundle.json` (+ `tiny.pt`, `base.pt`), `outputs/color_run/best.pt`, and `outputs/cap_lstm_tuned/best.pt`. When present on disk, `outputs/scratch_m2/model.pt` and `outputs/caption_transformer_wide/best.pt` are auto-discovered so a single launch enables both classifiers and both caption decoders. Pass `--bundle`, `--scratch-checkpoint`, `--color-checkpoint`, `--caption-checkpoint`, `--caption-alt-checkpoint`, `--encoder-checkpoint`, `--skip-encoder-hash`, `--prepared-dir`, `--device`, `--host`, `--port`, or `--share` to override paths or serving settings (see `python -m src.gui --help`). Any task whose weights are absent shows a short status message without breaking the other tabs, and the "Loaded models" accordion lists ready/missing checkpoints.
 
 ## Experiment Tracking
 

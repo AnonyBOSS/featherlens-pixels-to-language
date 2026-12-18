@@ -1,6 +1,6 @@
 """Task 3 caption analysis: trivial baselines, caption collapse, significance and decoding sweeps.
 
-These answer the questions a high BLEU on CUB raises (review F1, F5, F12):
+These answer the key quality questions behind high CUB BLEU scores:
 
 * ``baselines``: what BLEU does one fixed caption get, and what does copying the
   caption of the nearest train image get? The constant caption is either the most

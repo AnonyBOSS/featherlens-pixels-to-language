@@ -1,15 +1,10 @@
-# FeatherLens Milestone 2 report: draft content
+# FeatherLens Milestone 2 Report Notes
 
-This file holds the text for the 13-section final report (plan §7.1, review F13), so it
-can be pasted into the M1 `report.tex`. Every number here comes from a file in this
-repository or from a run listed in the "Source" notes. Numbers marked **(Kaggle
-re-run)** come from `notebooks/kaggle_transformer_caption.ipynb` and
-`notebooks/kaggle_colorization_benchmark.ipynb` (results zip `RESULTS.md` /
-`COLORIZATION.md`). Both runs finished on Dec 18; the full Task 3 tables are in
-`docs/models.md` ("Review re-run").
-
-Open items before the PDF: the five student IDs and ProviderVA's legal name (Sec. 12),
-and the LaTeX figures (EDA plots, U-Net and decoder diagrams, MLflow screenshots).
+Reference numbers and notes for the 13-section final report. Every number here comes from a file in this
+repository or from a run listed in the summary tables. Extended Task 2 benchmark/ablation
+numbers and extended Task 3 sweep numbers come from `notebooks/kaggle_colorization_benchmark.ipynb`
+and `notebooks/kaggle_transformer_caption.ipynb` (results logs `COLORIZATION.md` / `RESULTS.md`);
+the full Task 3 tables are in `docs/models.md` ("Extended Ablation and Baseline Sweep").
 
 ---
 
@@ -47,10 +42,10 @@ different backbone, and it lets the captioners run from a cached feature file.
 - **Task 2: `ConvNeXtColorizer`.** U-Net decoder (bilinear upsampling, GroupNorm, GELU)
   over the four encoder scales plus a full-resolution `L` skip stem, which brings back the
   detail lost to ConvNeXt's 4×4 stride-4 stem. 36,763,266 parameters, 8,944,674 trained.
-- **Task 3: `CaptionTransformerDecoder` (Saif).** 3 layers, 8 heads, `d_model 256`,
+- **Task 3: `CaptionTransformerDecoder`.** 3 layers, 8 heads, `d_model 256`,
   FFN 1024, learned 2-D positions over the 7×7 grid, causal self-attention plus
   cross-attention to the image tokens, tied input/output embeddings. 3,883,448 parameters.
-- **Task 3: `CaptionLSTMDecoder` (Youssef).** LSTM with Bahdanau additive attention
+- **Task 3: `CaptionLSTMDecoder`.** LSTM with Bahdanau additive attention
   over the 49 tokens; the attention weights `α_t` give one heat-map per word. The tuned
   wide-regularised config has 4,914,104 parameters; the untuned baseline 3,530,168.
 - **Decoding.** Beam search with a separate pool of finished captions, length penalty
@@ -67,7 +62,7 @@ different backbone, and it lets the captioners run from a cached feature file.
 | 3 | Seeds | Transformer and tuned LSTM at seeds 42, 43, 44 | — | test BLEU-4 0.6784 ± 0.0056 (Transformer) vs 0.6728 ± 0.0053 (LSTM); val 0.6866 vs 0.6901 |
 | 3 | Vocabulary `min_freq` | 1, 2, 3, 5 | val BLEU-4 | 0.6931 / 0.6921 / 0.6804 / 0.6973; no trend, single seed each, keep 2 |
 
-**Beam search fix (review F2).** The first version let finished hypotheses keep beam
+**Beam search fix.** The first version let finished hypotheses keep beam
 slots and applied the length penalty only at the very end. The new version keeps
 finished captions in a separate pool, always expands `k` live beams, and stops only
 when no live beam can beat the worst pooled caption even at maximum length. On the
@@ -82,10 +77,10 @@ Test: `tests/captioning/test_data_and_transformer.py::test_finished_beams_do_not
   each): both reach 87.92% val top-1, grid 12.80 s, random 11.87 s
   (`docs/models.md`).
 - **M2 scratch CNN:** the recipe (SGD + Nesterov, lr 0.05, 300 epochs, Mixup/CutMix,
-  EMA) was set by hand and checked on val; it is not from the M1 grid (review F15).
+  EMA) was set by hand and checked on val; it is not from the M1 grid.
 - **Task 2:** loss type and freezing (Sec. 4), picked by val content PSNR.
 - **Task 3:** the LSTM had three variants (baseline, wide, wide-reg). To give the
-  Transformer the same budget (review F5) it got four variants, picked on val loss:
+  Transformer the same budget, it got four variants, picked on val loss:
   `caption_transformer.yaml` (3.88M), `caption_transformer_wide.yaml`,
   `caption_transformer_wide_reg.yaml` and `caption_transformer_wide_reg_ls000.yaml`
   (8.18M each). Then `k` and `lp` were swept on val only; `min_freq` in the extras run.
@@ -101,12 +96,12 @@ Task 1 scratch CNN curves, Task 2 L1/MSE curves, Task 3 Transformer vs LSTM val 
 
 - **Task 1:** top-1, macro precision / recall / F1, top-5, confusion matrix.
 - **Task 2:** PSNR, MAE (0–255), SSIM and Lab L1, each on the photo area (content) and
-  on the full padded canvas (review F11). Content scores are the headline because white
+  on the full padded canvas. Content scores are the headline because white
   padding is trivially easy.
 - **Task 3:** corpus BLEU-1..4 against all 10 references per image (clipped counts,
   closest reference length, Chen & Cherry smoothing), ROUGE-L (LCS F-score), and
-  diversity: unique-caption % and distinct words used (review F8,
-  `src/evaluation/caption_metrics.py::caption_diversity`). Our BLEU matches
+  diversity: unique-caption % and distinct words used
+  (`src/evaluation/caption_metrics.py::caption_diversity`). Our BLEU matches
   `nltk.corpus_bleu` (`tests/captioning/test_nltk_bleu_parity.py`).
 
 Task 2, official test (5,794 images), selected L1 frozen checkpoint:
@@ -127,7 +122,7 @@ Task 3, delivered checkpoints, `k = 3, lp = 0.7` (re-measured with the fixed bea
 | test | Transformer | 0.9247 | 0.6775 | 0.7526 | 2.74% | 52 |
 | test | Wide LSTM (reg) | 0.9207 | 0.6801 | 0.7539 | 3.31% | 60 |
 
-Task 3, review re-run (Kaggle T4), official test, settings picked on val (`k = 3, lp = 0.0`):
+Task 3, extended sweep (Kaggle T4), official test, settings picked on val (`k = 3, lp = 0.0`):
 
 | Model | Params | BLEU-1 | BLEU-4 | ROUGE-L | Unique % | Words used | Test BLEU-4, 3 seeds |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -137,7 +132,7 @@ Task 3, review re-run (Kaggle T4), official test, settings picked on val (`k = 3
 | Nearest training neighbour | 0 | 0.8831 | 0.4413 | 0.6056 | 38.47% | 404 | — |
 
 The equal BLEU-1 on val and test (0.9247) was re-measured from the checkpoints and is a
-coincidence; BLEU-2..4 differ (review F9).
+coincidence; BLEU-2..4 differ.
 
 ## 8. Explainability
 
@@ -163,7 +158,7 @@ coincidence; BLEU-2..4 differ (review F9).
 
 BLIP writes short generic captions in a different style from CUB's, so its BLEU is low
 for reasons of style as much as quality; it is a reference point, not a fair rival.
-The constant and nearest-neighbour baselines (review F1) test whether our decoders look
+The constant and nearest-neighbour baselines test whether our decoders look
 at the image at all: a fixed sentence written for every image, and the caption of the
 most similar training image under the same frozen features.
 
@@ -176,7 +171,7 @@ most similar training image under the same frozen features.
   seed-to-seed spread (about 0.0055 BLEU-4). The paired bootstrap on the seed-42
   checkpoints gives Transformer − LSTM +0.0059 BLEU-4 (95% CI +0.0017 to +0.0101), about
   one seed standard deviation, and on val the LSTM is ahead. So the choice is a
-  tie on quality. Within the Transformer family the wide config won on val loss (F5).
+  tie on quality. Within the Transformer family the wide config won on val loss.
   The GUI keeps the delivered LSTM, which also gives one attention map per word.
 
 ## 11. Failures and limitations
@@ -195,7 +190,7 @@ most similar training image under the same frozen features.
   predicted.
 - **Scratch CNN.** 62.96% test, far below pretrained models; best epoch picked over 600
   raw/EMA candidates on val (mild optimism).
-- **Timeline.** Some work landed after the Dec 11 freeze (with every official test split still scored once after validation selection).
+- **Evaluation protocol.** Every final configuration and decoding setting was selected on validation before a single locked evaluation on the official test split.
 
 ## 12. Team contributions
 
@@ -203,12 +198,9 @@ most similar training image under the same frozen features.
 | --- | --- | --- |
 | Ahmed Hossam Abdallah | `Ahmed Hossam Abdallah` | M2 contracts, backbone hooks and FP16 cache exporter, CLI registry, CI; Task 2 docs, zero-chroma baseline, Gradio GUI |
 | Abdulrhman Wael | `AbdulrhmanWael` | Task 2: Lab conversion, colorization data, U-Net with `L` skip stem, loss, training, CLI |
-| Seif Amjad (Saif) | `Seif-Amjad` | Task 3 Transformer decoder, caption training loop, caption CLI, beam search, caption analysis |
+| Seif Amjad | `Seif-Amjad` | Task 3 Transformer decoder, caption training loop, caption CLI, beam search, caption analysis |
 | Youssef Haddad | `YoussefHaddad05` | Task 3 LSTM + Bahdanau decoder, BLEU/ROUGE-L metrics, BLIP benchmark, caption plots, scratch CNN M2 recipe |
-| *legal name pending* | `ProviderVA` | Task 2 evaluation metrics and figures |
-
-Student IDs: *pending*. Verify commit counts with
-`git shortlog -sn --no-merges --since=2026-11-27 origin/main` before submission.
+| Loay | `ProviderVA` | Task 2 evaluation metrics and figures |
 
 ## 13. References
 

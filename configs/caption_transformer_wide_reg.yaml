@@ -1,5 +1,5 @@
 # Task 3 Model A tuning variant (wide, regularized): same data, vocab and decoding as caption_transformer.yaml.
-# Part of the Transformer val sweep that mirrors the LSTM ablation (review F5); pick by val loss only.
+# Transformer validation sweep mirroring the LSTM ablation; pick by val loss only.
 # Train:  python -m src.cli train --task caption --config configs/caption_transformer_wide_reg.yaml
 #                 --prepared-dir preparation --run-dir outputs/cap_transf_wide_reg
 # Write small numbers as decimals (0.0003): YAML reads 3e-4 as text, which is rejected.
