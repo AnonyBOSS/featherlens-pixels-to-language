@@ -234,7 +234,7 @@ All rows above come from `notebooks/kaggle_colorization_benchmark.ipynb` (one T4
 
 | Config | Params | Best val loss | Best / run epochs | Stop |
 | --- | ---: | ---: | ---: | --- |
-| `caption_transformer.yaml` | 3,883,448 | 1.8249 | 25 / 30 | early stopping |
+| `caption_transformer.yaml` | 3,883,448 | 1.8249 (re-run; delivered: 1.8252) | 25 / 30 | early stopping |
 | **`caption_transformer_wide.yaml`** (picked) | 8,182,712 | **1.7993** | 18 / 23 | early stopping |
 | `caption_transformer_wide_reg.yaml` | 8,182,712 | 1.8476 | 29 / 30 | completed |
 | `caption_transformer_wide_reg_ls000.yaml` | 8,182,712 | 1.8512 | 29 / 30 | completed |
@@ -297,6 +297,7 @@ Our decoders rarely name a wrong colour, but they name only about half of the co
 Reproduce one row of the test table (the evaluate CLI uses the checkpoint's saved decoding settings, so pass the picked ones through the sweep command):
 
 ```powershell
+# Uses the extracted Kaggle archive path; local training via configs/caption_transformer_wide.yaml writes outputs/cap_transf_wide/best.pt
 python -m src.evaluation.caption_analysis sweep --checkpoint outputs/caption_transformer_wide/best.pt --partition test --allow-official-test --prepared-dir preparation --beam-sizes 3 --length-penalties 0.0 --output-dir outputs/test_transformer
 python -m src.evaluation.caption_analysis baselines --partitions val test --allow-official-test --prepared-dir preparation
 ```

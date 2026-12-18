@@ -145,9 +145,10 @@ coincidence; BLEU-2..4 differ (review F9).
 - **Task 3:** LSTM attention maps, one 7×7 `α_t` grid per generated word, upsampled
   over the image (`src/visualization/caption_plots.py`). Transformer cross-attention can
   be shown the same way, averaged over heads.
-- **Colour words (review F12).** For each colour word a model writes, we check whether
-  at least 3 of the 10 human captions use it. The share that fails is the colour
-  hallucination rate (`python -m src.evaluation.caption_analysis colours`). On test the
+- **Colour words.** **Colour hallucination rate** measures the share of predicted colour
+  words that appear in **0** of the image's 10 human captions, whereas **consensus
+  colour recall** measures the share of colours named by **>= 3** of the 10 human
+  captions that the model mentions (`python -m src.evaluation.caption_analysis colours`). On test the
   wide Transformer names a colour no reference uses in 2.00% of colour mentions (3.73% of
   images), and it recalls 54% of the colours that at least 3 references agree on. BLIP:
   5.56% hallucinated, 9.61% recall.
@@ -194,7 +195,7 @@ most similar training image under the same frozen features.
   predicted.
 - **Scratch CNN.** 62.96% test, far below pretrained models; best epoch picked over 600
   raw/EMA candidates on val (mild optimism).
-- **Timeline.** Some work landed after the Dec 11 freeze (see `docs/oral_prep_m2.md`).
+- **Timeline.** Some work landed after the Dec 11 freeze (with every official test split still scored once after validation selection).
 
 ## 12. Team contributions
 
