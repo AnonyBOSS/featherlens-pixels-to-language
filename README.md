@@ -121,7 +121,6 @@ Model files are too large for Git and live in the team Drive folder linked in th
 | `selected_caption_lstm_224.zip` | all files -> `outputs/cap_lstm_tuned/` | Task 3 delivered Wide LSTM (`lp=0.7` CLI and GUI default) |
 | `selected_caption_transformer_224.zip` | all files -> `outputs/cap_transf/` | Task 3 delivered base Transformer (`lp=0.7`) |
 | `selected_caption_transformer_wide_224.zip` | all files -> `outputs/caption_transformer_wide/` | Task 3 Wide Transformer (`configs/caption_transformer_wide.yaml`, seed 42, `lp=0.0`; `best.pt`, `best.pt.sha256`, `vocab.json`; local `--run-dir` defaults to `outputs/cap_transf_wide/`) |
-| `selected_caption_lstm_sweep_224.zip` | all files -> `outputs/caption_lstm_tuned/` | Task 3 sweep Wide LSTM (Regularized, seed 42, `lp=0.0`; `best.pt`, `best.pt.sha256`, `vocab.json`; distinct from the delivered `lp=0.7` GUI default in `outputs/cap_lstm_tuned/`) |
 | `spatial_{train,val,test}_224.pt` | `outputs/cache/` | Task 3 caption training and evaluation |
 | `task3_combined_plots/` | Optional (`outputs/task3_combined_plots/`) | Combined Task 3 attention and metric report figures |
 
