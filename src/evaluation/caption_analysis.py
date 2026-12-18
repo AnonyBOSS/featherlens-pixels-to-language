@@ -426,14 +426,33 @@ def _cmd_baselines(args: argparse.Namespace) -> int:
     return 0
 
 
+def _report_labels(paths: list[Path]) -> list[str]:
+    """Name each predictions file by its stem, adding parent folders when stems collide.
+
+    Runs often write ``predictions_test.jsonl`` into several output folders; keying the
+    reports by stem alone would let the later file overwrite the earlier one.
+    """
+    labels = [path.stem for path in paths]
+    depth = 1
+    while len(set(labels)) < len(labels) and depth <= max(len(path.parts) for path in paths):
+        counts = {label: labels.count(label) for label in labels}
+        labels = [
+            "/".join(path.with_suffix("").parts[-(depth + 1):]) if counts[label] > 1 else label
+            for path, label in zip(paths, labels)
+        ]
+        depth += 1
+    return labels
+
+
 def _cmd_collapse(args: argparse.Namespace) -> int:
     reports = {}
-    for path in map(Path, args.predictions):
+    paths = [Path(p) for p in args.predictions]
+    for path, label in zip(paths, _report_labels(paths)):
         rows = _read_jsonl(path)
-        reports[path.stem] = collapse_report([row["hypothesis"] for row in rows],
-                                             [row["references"] for row in rows], top=args.top)
-        report = reports[path.stem]
-        print(f"{path.stem}: {report['model']['unique_caption_pct']:.2f}% unique, "
+        reports[label] = collapse_report([row["hypothesis"] for row in rows],
+                                         [row["references"] for row in rows], top=args.top)
+        report = reports[label]
+        print(f"{label}: {report['model']['unique_caption_pct']:.2f}% unique, "
               f"{int(report['model']['vocab_used'])} words, top-10 captions cover "
               f"{report['top_10_share_pct']:.1f}% of images", flush=True)
     _write_json(Path(args.output_dir) / "collapse_report.json", reports)
@@ -442,7 +461,8 @@ def _cmd_collapse(args: argparse.Namespace) -> int:
 
 def _cmd_colours(args: argparse.Namespace) -> int:
     reports = {}
-    for path in map(Path, args.predictions):
+    paths = [Path(p) for p in args.predictions]
+    for path, label in zip(paths, _report_labels(paths)):
         rows = _read_jsonl(path)
         hyps = [row.get("hypothesis", row.get("caption", row.get("prediction"))) for row in rows]
         refs = [row.get("references") for row in rows]
@@ -450,8 +470,8 @@ def _cmd_colours(args: argparse.Namespace) -> int:
             print(f"skipping {path}: rows need a hypothesis and references", file=sys.stderr)
             continue
         report = colour_report(hyps, refs, consensus=args.consensus)
-        reports[path.stem] = report
-        print(f"{path.stem}: {report['hallucination_rate_pct']:.2f}% of colour mentions hallucinated, "
+        reports[label] = report
+        print(f"{label}: {report['hallucination_rate_pct']:.2f}% of colour mentions hallucinated, "
               f"{report['images_with_hallucinated_colour_pct']:.2f}% of images, consensus recall "
               f"{report['consensus_recall_pct']:.2f}%", flush=True)
     _write_json(Path(args.output_dir) / "colour_report.json", reports)
@@ -471,7 +491,8 @@ def _cmd_bootstrap(args: argparse.Namespace) -> int:
     )
     result.update(a=str(args.a), b=str(args.b))
     print(json.dumps(result), flush=True)
-    _write_json(Path(args.output_dir) / f"bootstrap_{Path(args.a).stem}_vs_{Path(args.b).stem}.json", result)
+    label_a, label_b = (label.replace("/", "__") for label in _report_labels([Path(args.a), Path(args.b)]))
+    _write_json(Path(args.output_dir) / f"bootstrap_{label_a}_vs_{label_b}.json", result)
     return 0
 
 

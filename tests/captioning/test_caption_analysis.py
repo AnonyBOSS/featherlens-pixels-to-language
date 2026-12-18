@@ -8,6 +8,7 @@ import torch
 
 from src.evaluation.caption_analysis import (
     _ConstantScorer,
+    _report_labels,
     best_constant_caption,
     collapse_report,
     colour_report,
@@ -136,3 +137,27 @@ def test_colours_cli(tmp_path):
     _write_predictions(path, ["a red bird"], [["a red bird"]])
     assert main(["colours", str(path), "--output-dir", str(tmp_path)]) == 0
     assert json.loads((tmp_path / "colour_report.json").read_text())["p"]["hallucinated_mentions"] == 0
+
+
+def test_reports_keep_files_that_share_a_name(tmp_path):
+    refs = [["a red bird"], ["a blue bird"]]
+    lstm, transformer = tmp_path / "lstm" / "predictions_test.jsonl", tmp_path / "transformer" / "predictions_test.jsonl"
+    for path in (lstm, transformer):
+        path.parent.mkdir()
+    _write_predictions(lstm, ["a red bird", "a blue bird"], refs)
+    _write_predictions(transformer, ["a green bird", "a green bird"], refs)
+    assert _report_labels([lstm, transformer]) == ["lstm/predictions_test", "transformer/predictions_test"]
+    assert _report_labels([tmp_path / "a.jsonl", tmp_path / "b.jsonl"]) == ["a", "b"]
+
+    assert main(["colours", str(lstm), str(transformer), "--output-dir", str(tmp_path)]) == 0
+    colours = json.loads((tmp_path / "colour_report.json").read_text())
+    assert colours["lstm/predictions_test"]["hallucinated_mentions"] == 0
+    assert colours["transformer/predictions_test"]["hallucinated_mentions"] == 2
+
+    assert main(["collapse", str(lstm), str(transformer), "--output-dir", str(tmp_path)]) == 0
+    collapse = json.loads((tmp_path / "collapse_report.json").read_text())
+    assert collapse["lstm/predictions_test"]["model"]["unique_captions"] == 2.0
+    assert collapse["transformer/predictions_test"]["model"]["unique_captions"] == 1.0
+
+    assert main(["bootstrap", str(lstm), str(transformer), "--samples", "20", "--output-dir", str(tmp_path)]) == 0
+    assert (tmp_path / "bootstrap_lstm__predictions_test_vs_transformer__predictions_test.json").is_file()
