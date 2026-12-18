@@ -177,7 +177,7 @@ def test_caption_length_penalty_override_and_run_config_none_fallback(artifacts,
     assert default_res["decoding"]["length_penalty"] == 0.7
     assert override_res["decoding"]["length_penalty"] == 0.0
 
-    # Strip run_config cleanly to simulate a pre-PR #26 checkpoint.
+    # Strip run_config cleanly to simulate a legacy checkpoint without run_config.
     stripped = tmp_path / "legacy_caption.pt"
     payload = torch.load(artifacts["paths"].caption_checkpoint, map_location="cpu", weights_only=True)
     payload["run_config"] = None
@@ -257,10 +257,19 @@ def test_app_resolve_paths_fallbacks(tmp_path, monkeypatch):
 
 
 def test_app_pipeline_empty_image_and_default_length_penalty(artifacts):
-    from src.gui.app import _default_length_penalty, _pipeline_outputs
+    from src.gui.app import (
+        _caption_outputs,
+        _classification_outputs,
+        _colorization_outputs,
+        _default_length_penalty,
+        _pipeline_outputs,
+    )
 
     service = FeatherLensService(artifacts["paths"])
     assert _pipeline_outputs(service, None, "ensemble", 3) == (None, None, None, None, "", "Upload a bird photo first.")
+    assert _classification_outputs(service, None, "ensemble", "tiny") == (None, None, "Upload a bird photo first.")
+    assert _colorization_outputs(service, None) == (None, None, None, "Upload a bird photo first.")
+    assert _caption_outputs(service, None, 3) == "Upload a bird photo first."
     assert _default_length_penalty(service) == 0.7
 
     wide_paths = GuiModelPaths(

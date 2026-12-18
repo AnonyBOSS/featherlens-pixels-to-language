@@ -35,13 +35,19 @@ def _status_markdown(service: FeatherLensService) -> str:
     return "\n".join(lines)
 
 
+class _MissingImageError(ValueError):
+    """Raised cleanly when an action is submitted before uploading a photo."""
+
+
 def _require_image(image_path: str | None) -> str:
     if not image_path:
-        raise ValueError("Upload an image first.")
+        raise _MissingImageError("Upload a bird photo first.")
     return image_path
 
 
 def _friendly(error: Exception) -> str:
+    if isinstance(error, _MissingImageError):
+        return str(error)
     if isinstance(error, ModelUnavailable):
         return f"Not available: {error}"
     return f"{type(error).__name__}: {error}"

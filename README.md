@@ -127,15 +127,14 @@ Model files are too large for Git and live in the team Drive folder linked in th
 
 ## Graphical Interface
 
-A Gradio app runs every task on one uploaded photo: species classification with a Grad-CAM overlay (ensemble or scratch CNN), colorization of the grayscale version next to the original, and a generated caption. It calls the same inference code as the CLI, so results match.
+A Gradio app runs every task on one uploaded photo: species classification with a Grad-CAM overlay (ensemble or scratch CNN), colorization of the grayscale version next to the original, and image captioning. Both the **Full pipeline** and **Captioning** tabs provide an in-app **Caption model** switcher (`Wide LSTM` / `Wide Transformer`) with the `Length penalty` slider synced automatically (`0.7` for `Wide LSTM`, `0.0` for `Wide Transformer`). All inference calls the shared CLI pipeline so results match.
 
 ```powershell
 pip install -r requirements-gui.txt
-python -m src.gui                       # opens http://127.0.0.1:7860
-python -m src.gui --scratch-checkpoint outputs/scratch_m2/model.pt --device cuda
+python -m src.gui --device cpu          # opens http://127.0.0.1:7860
 ```
 
-Defaults: `classifier/bundle.json` (+ `tiny.pt`, `base.pt`), `outputs/color_run/best.pt`, and `outputs/cap_lstm_tuned/best.pt`. Pass `--bundle`, `--color-checkpoint`, `--caption-checkpoint` or `--encoder-checkpoint` to point at other files. A task whose weights are missing shows a short message instead of failing, and the "Loaded models" panel lists what was found.
+Defaults: `classifier/bundle.json` (+ `tiny.pt`, `base.pt`), `outputs/color_run/best.pt`, and `outputs/cap_lstm_tuned/best.pt`. When present on disk, `outputs/scratch_m2/model.pt` and `outputs/caption_transformer_wide/best.pt` are auto-discovered so a single launch enables both classifiers and both caption decoders. Pass `--bundle`, `--scratch-checkpoint`, `--color-checkpoint`, `--caption-checkpoint`, `--caption-alt-checkpoint`, `--encoder-checkpoint`, `--skip-encoder-hash`, `--prepared-dir`, `--device`, `--host`, `--port`, or `--share` to override paths or serving settings (see `python -m src.gui --help`). Any task whose weights are absent shows a short status message without breaking the other tabs, and the "Loaded models" accordion lists ready/missing checkpoints.
 
 ## Experiment Tracking
 
