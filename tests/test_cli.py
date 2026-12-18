@@ -500,6 +500,21 @@ def test_cli_dispatches_predict_with_beam_size(task_registry):
     action, args = handler.calls[0]
     assert action == "predict"
     assert args.beam_size == 3
+    assert args.length_penalty is None
+
+
+@pytest.mark.parametrize("command", ["evaluate", "predict"])
+def test_cli_dispatches_caption_length_penalty(task_registry, command):
+    handler = _RecordingTask("caption")
+    task_registry.register_task("caption", handler)
+    extra = ["--image", "bird.jpg"] if command == "predict" else ["--partition", "val"]
+
+    assert cli.main([command, "--task", "caption", "--checkpoint", "best.pt", *extra,
+                     "--length-penalty", "0.0"]) == 0
+
+    action, args = handler.calls[0]
+    assert action == command
+    assert args.length_penalty == 0.0
 
 
 @pytest.mark.parametrize("command", ["evaluate", "test"])

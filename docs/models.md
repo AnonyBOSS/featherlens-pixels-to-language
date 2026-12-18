@@ -226,7 +226,7 @@ All rows above come from `notebooks/kaggle_colorization_benchmark.ipynb` (one T4
 
 ### Extended Ablation and Baseline Sweep
 
-`notebooks/kaggle_transformer_caption.ipynb` and `notebooks/kaggle_caption_extras.ipynb` ran the extended Task 3 ablations, multi-seed checks, and trivial baselines on a T4 GPU (about 2 h 35 min total). Everything was picked on val and then scored once on the official test split. Unique % and Vocab used come from `evaluate_captions`.
+`notebooks/kaggle_transformer_caption.ipynb` and `notebooks/kaggle_caption_extras.ipynb` ran the extended Task 3 ablations, multi-seed checks, and trivial baselines on a T4 GPU (about 2 h 35 min total). Every config, checkpoint and decoding setting was picked on val only; the test split was scored for reporting, more than once (see [below](#evaluation-protocol-and-test-split-use)). Unique % and Vocab used come from `evaluate_captions`.
 
 **Delivered checkpoint verification.** Re-scoring the delivered Drive checkpoints with the pooled beam search reproduces the saved Drive metrics at `k = 3, lp = 0.7` (for example Transformer test BLEU-4 0.6775, LSTM test 0.6801), so the primary tables above stand. The only difference is greedy LSTM test Unique % (21.19% reproduced vs 21.16% saved, BLEU-4 0.5912 vs 0.5913): about two captions out of 5,794, which fits FP16 decoding on a different GPU. Greedy decoding does not use the beam code at all.
 
@@ -253,12 +253,14 @@ Length penalty barely matters (at `k = 3` the Transformer goes from 0.6942 at `l
 | Model | Params | BLEU-1 | BLEU-2 | BLEU-3 | BLEU-4 | ROUGE-L | Avg len | Unique % | Vocab used |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Wide Transformer, seed 42 | 8,182,712 | 0.9219 | 0.8421 | 0.7620 | **0.6862** | **0.7571** | 12.00 | 3.00% | 51 |
-| Wide LSTM (reg), seed 42 | 4,914,104 | 0.9205 | 0.8403 | 0.7586 | 0.6803 | 0.7527 | 12.00 | 3.76% | 58 |
+| Wide LSTM (reg), retrained seed 42¹ | 4,914,104 | 0.9205 | 0.8403 | 0.7586 | 0.6803 | 0.7527 | 12.00 | 3.76% | 58 |
 | Wide Transformer, greedy (`k=1`) | 8,182,712 | 0.9006 | 0.7956 | 0.6922 | 0.5951 | 0.6812 | 12.82 | 16.79% | 90 |
 | Constant: best train caption on val | 0 | 0.8987 | — | — | 0.6056 | 0.7134 | 12.00 | 0.02% | 11 |
 | Constant: most frequent train caption | 0 | 0.8743 | — | — | 0.5756 | 0.7028 | 12.00 | 0.02% | 11 |
 | Nearest train neighbour (frozen features) | 0 | 0.8831 | — | — | 0.4413 | 0.6056 | — | 38.47% | 404 |
 | Zero-shot BLIP | External | 0.4315 | 0.2542 | 0.1488 | 0.0749 | 0.3295 | 8.10 | 25.11% | 324 |
+
+¹ The sweep retrained the Wide LSTM config (seeds 42–44) so both decoders went through the same protocol. This seed-42 checkpoint (`9552d902…`) is not the delivered Drive checkpoint (`9ba0870a…`, 0.6801 BLEU-4 at `lp = 0.7`). Single-checkpoint rows are shown here for detail; the headline numbers are the 3-seed means under "Seeds and significance".
 
 The constant baselines write one sentence for every image ("this bird has wings that are black and has a white belly" is the best one on val). Both decoders beat it by about 0.08 BLEU-4 and 0.04 ROUGE-L, so they do use the image, but greedy decoding does **not** beat it. On CUB, BLEU and ROUGE-L reward the common template, which is also why beam search collapses onto a few sentences:
 
@@ -292,15 +294,28 @@ A paired bootstrap over test images (1,000 resamples, seed-42 checkpoints) gives
 | Delivered LSTM, `k=3` | 2.07% | 3.87% | 54.45% |
 | Zero-shot BLIP | 5.56% | 1.78% | 9.61% |
 
-Our decoders rarely name a wrong colour, but they name only about half of the colours the annotators agree on, which matches the template collapse above. BLIP hardly mentions colour at all.
+Our decoders rarely name a wrong colour, but they name only about half of the colours the annotators agree on, which matches the template collapse above. BLIP hardly mentions colour at all. Colour recall is the clearest sign that the decoders read the image and are not only filling the template: a constant caption names the same two colours for every bird, while ours recall 54% of the consensus colours against BLIP's 9.6%.
 
-Reproduce one row of the test table (the evaluate CLI uses the checkpoint's saved decoding settings, so pass the picked ones through the sweep command):
+Reproduce one row of the test table. By default the evaluate CLI and the GUI use the checkpoint's saved decoding settings (`lp = 0.7` for every checkpoint here), so pass the val-picked length penalty explicitly, either with `--length-penalty` or through the sweep command:
 
 ```powershell
 # Unpack selected_caption_transformer_wide_224.zip -> outputs/caption_transformer_wide/ (local training via configs/caption_transformer_wide.yaml writes outputs/cap_transf_wide/best.pt)
+python -m src.cli evaluate --task caption --checkpoint outputs/caption_transformer_wide/best.pt --prepared-dir preparation --partition test --allow-official-test --beam-size 3 --length-penalty 0.0
 python -m src.evaluation.caption_analysis sweep --checkpoint outputs/caption_transformer_wide/best.pt --partition test --allow-official-test --prepared-dir preparation --beam-sizes 3 --length-penalties 0.0 --output-dir outputs/test_transformer
 python -m src.evaluation.caption_analysis baselines --partitions val test --allow-official-test --prepared-dir preparation
 ```
+
+### Evaluation protocol and test-split use
+
+All selection used val only: configs and checkpoints by val loss, `k`, `lp` and `min_freq` by val BLEU-4, and the Task 2 loss and freezing by val content PSNR. Every test command needs `--allow-official-test`. The test split was still scored more than once, and the plan's "single frozen test run after Dec 11" did not hold:
+
+- **Dec 15–16:** the delivered Transformer and LSTM checkpoints, at `k = 1` and `k = 3`.
+- **Dec 17:** the scratch CNN and the Task 2 colorizer, once each after val selection. The selected colorizer was scored again on Dec 18 next to the published baselines (same checkpoint).
+- **Dec 18:** the same delivered caption checkpoints again with the fixed beam search (identical scores). The Transformer width sweep was set up after the Dec 16 test numbers were known, although its pick was made on val loss.
+- **Dec 18:** the picked settings for both decoders, plus `k = 1, 5` at the picked `lp` and seeds 43 and 44. These were for reporting only; nothing was chosen from them.
+- **Dec 18:** the ECCV16 and SIGGRAPH17 colorization baselines on val and test. SIGGRAPH17's hint mask was corrected to the authors' zero mask after its first run (17.9 dB content PSNR, from a −0.5 mask), and it was scored again (23.87 dB on test).
+
+Code kept changing after the Dec 11 freeze (Dec 13–18), mostly the LSTM decoder, the evaluation tools, the beam-search fix, the extended sweeps and the GUI.
 
 ### Task 3 CLI commands and Google Drive artifacts
 

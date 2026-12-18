@@ -122,14 +122,20 @@ Task 3, delivered checkpoints, `k = 3, lp = 0.7` (re-measured with the fixed bea
 | test | Transformer | 0.9247 | 0.6775 | 0.7526 | 2.74% | 52 |
 | test | Wide LSTM (reg) | 0.9207 | 0.6801 | 0.7539 | 3.31% | 60 |
 
-Task 3, extended sweep (Kaggle T4), official test, settings picked on val (`k = 3, lp = 0.0`):
+Task 3, extended sweep (Kaggle T4), official test, settings picked on val (`k = 3, lp = 0.0`).
+The headline is the mean ± std over seeds 42, 43 and 44; the other columns are the seed-42
+checkpoint. Seed 42 is the best Transformer seed, so its single score overstates a typical run.
 
-| Model | Params | BLEU-1 | BLEU-4 | ROUGE-L | Unique % | Words used | Test BLEU-4, 3 seeds |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Wide Transformer (seed 42) | 8.18M | 0.9219 | 0.6862 | 0.7571 | 3.00% | 51 | 0.6784 ± 0.0056 |
-| Wide LSTM, reg (seed 42) | 4.91M | 0.9205 | 0.6803 | 0.7527 | 3.76% | 58 | 0.6728 ± 0.0053 |
-| Constant caption (best on val) | 0 | 0.8987 | 0.6056 | 0.7134 | 0.02% | 11 | — |
-| Nearest training neighbour | 0 | 0.8831 | 0.4413 | 0.6056 | 38.47% | 404 | — |
+| Model | Params | **Test BLEU-4, 3 seeds** | **Test ROUGE-L, 3 seeds** | BLEU-1 (s42) | BLEU-4 (s42) | ROUGE-L (s42) | Unique % (s42) | Words used (s42) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Wide Transformer | 8.18M | **0.6784 ± 0.0056** | **0.7526 ± 0.0032** | 0.9219 | 0.6862 | 0.7571 | 3.00% | 51 |
+| Wide LSTM, reg (retrained in the sweep) | 4.91M | **0.6728 ± 0.0053** | **0.7491 ± 0.0026** | 0.9205 | 0.6803 | 0.7527 | 3.76% | 58 |
+| Constant caption (best on val) | 0 | — | — | 0.8987 | 0.6056 | 0.7134 | 0.02% | 11 |
+| Nearest training neighbour | 0 | — | — | 0.8831 | 0.4413 | 0.6056 | 38.47% | 404 |
+
+The LSTM row is the sweep's retrain of the Wide LSTM config (seed-42 checkpoint `9552d902…`), so
+both decoders went through the same protocol. It is not the delivered Drive/GUI checkpoint
+(`9ba0870a…`), which is the "Wide LSTM (reg)" row of the delivered table above.
 
 The equal BLEU-1 on val and test (0.9247) was re-measured from the checkpoints and is a
 coincidence; BLEU-2..4 differ.
@@ -154,13 +160,21 @@ coincidence; BLEU-2..4 differ.
 | --- | --- | --- |
 | 1 | Ensemble 90.30% test top-1 | Bilinear CNN 84.1%, DFL-CNN 87.4%, TransFG 91.7% (published) |
 | 2 | ConvNeXtColorizer 24.54 dB content PSNR (test) | zero-chroma 22.80 dB; Zhang et al. SIGGRAPH17 23.87 dB and ECCV16 21.72 dB with their released weights, same rows and metric code (`src/evaluation/published_colorizers.py`) |
-| 3 | Transformer, LSTM | zero-shot BLIP 0.0749 BLEU-4; one constant caption for every image 0.6056; nearest training neighbour's caption 0.4413; ours 0.6862 (wide Transformer) and 0.6803 (LSTM), all on test |
+| 3 | Wide Transformer 0.6784 ± 0.0056, Wide LSTM 0.6728 ± 0.0053 test BLEU-4 (3 seeds) | one constant caption for every image 0.6056; nearest training neighbour's caption 0.4413; zero-shot BLIP 0.0749, all on test |
+
+**Task 3 has to be read against the constant caption first.** One fixed sentence
+written for every image ("this bird has wings that are black and has a white belly")
+already gets 0.6056 BLEU-4 and 0.7134 ROUGE-L on test. Our decoders add about 0.07
+BLEU-4 and 0.04 ROUGE-L on top of it (3-seed means), and greedy decoding (0.5951) scores
+below it. So on CUB, BLEU mostly measures how well a caption matches the common template,
+and part of the beam-search gain is that beam search writes more template-like captions.
+The evidence that the decoders use the image is elsewhere: they recall 54% of the colours
+that at least 3 of the 10 annotators agree on (BLIP: 9.6%; a constant caption names the
+same colours for every bird), they rarely name a wrong colour (about 2% of colour words),
+and they beat the caption of the most similar training image (0.4413 BLEU-4) by a wide margin.
 
 BLIP writes short generic captions in a different style from CUB's, so its BLEU is low
 for reasons of style as much as quality; it is a reference point, not a fair rival.
-The constant and nearest-neighbour baselines test whether our decoders look
-at the image at all: a fixed sentence written for every image, and the caption of the
-most similar training image under the same frozen features.
 
 ## 10. Final selection
 
@@ -190,7 +204,17 @@ most similar training image under the same frozen features.
   predicted.
 - **Scratch CNN.** 62.96% test, far below pretrained models; best epoch picked over 600
   raw/EMA candidates on val (mild optimism).
-- **Evaluation protocol.** Every final configuration and decoding setting was selected on validation before a single locked evaluation on the official test split.
+- **Evaluation protocol and timeline.** All selection used val only, and every test
+  command needs `--allow-official-test`. The test split was still scored more than once,
+  so the plan's single frozen test run did not hold: the delivered caption checkpoints on
+  Dec 15–16 (`k = 1, 3`); the scratch CNN and colorizer on Dec 17; on Dec 18 the delivered
+  caption checkpoints again with the fixed beam search (identical scores), the picked sweep
+  models with `k = 1, 5` and seeds 43 and 44 for reporting only, and the published
+  colorizers. The Transformer width sweep was set up after the Dec 16 test numbers were
+  known, although its pick was made on val loss. SIGGRAPH17's hint mask was corrected to
+  the authors' zero mask after its first run (17.9 dB) and it was scored again (23.87 dB).
+  Code kept changing after the Dec 11 freeze (Dec 13–18). Full list: `docs/models.md`,
+  "Evaluation protocol and test-split use".
 
 ## 12. Team contributions
 

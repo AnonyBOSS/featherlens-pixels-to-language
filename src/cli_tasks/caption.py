@@ -71,11 +71,19 @@ def _load_trained(args: argparse.Namespace, device: torch.device) -> tuple[Any, 
     return decoder, vocabulary, payload
 
 
-def _decoding_options(run_config: dict[str, Any], beam_size: int | None) -> dict[str, Any]:
+def _decoding_options(
+    run_config: dict[str, Any], beam_size: int | None, length_penalty: float | None = None
+) -> dict[str, Any]:
+    """The checkpoint's saved decoding settings, with ``--beam-size`` / ``--length-penalty`` on top.
+
+    The GUI uses the same rule, so both give the same caption for the same checkpoint.
+    """
+    if length_penalty is not None and length_penalty < 0:
+        raise ValueError(f"--length-penalty must be >= 0, got {length_penalty}")
     return {
         "beam_size": run_config["beam_size"] if beam_size is None else beam_size,
         "max_len": run_config["max_len"],
-        "length_penalty": run_config["length_penalty"],
+        "length_penalty": run_config["length_penalty"] if length_penalty is None else float(length_penalty),
         "no_repeat_ngram": run_config["no_repeat_ngram"],
     }
 
@@ -150,7 +158,8 @@ class CaptionTask:
         """Score a checkpoint on ``--partition`` with the loss, BLEU-1..4 and ROUGE-L.
 
         Writes ``captions_{split}_beam{k}_metrics.json`` and, one row per image,
-        ``captions_{split}_beam{k}_predictions.jsonl``.
+        ``captions_{split}_beam{k}_predictions.jsonl`` (with ``_lp{lp}`` added when
+        ``--length-penalty`` overrides the checkpoint's saved value).
         """
         enforce_official_test_guard(args.split, getattr(args, "allow_official_test", False))
         device = _device(args.device)
@@ -161,7 +170,7 @@ class CaptionTask:
         prepared_dir = Path(args.prepared_dir or run_config["prepared_dir"])
         captions = load_split_captions(prepared_dir, split)
         cache = _load_cache(run_config, split)
-        decoding = _decoding_options(run_config, args.beam_size)
+        decoding = _decoding_options(run_config, args.beam_size, getattr(args, "length_penalty", None))
         loss = evaluate_caption_loss(
             decoder, CaptionFeatureDataset(cache, captions, vocabulary, max_len=run_config["max_len"]),
             batch_size=args.batch_size, device=device,
@@ -197,6 +206,8 @@ class CaptionTask:
         output_dir = Path(args.output_dir or checkpoint.parent)
         output_dir.mkdir(parents=True, exist_ok=True)
         prefix = f"captions_{split}_beam{decoding['beam_size']}"
+        if getattr(args, "length_penalty", None) is not None:  # keep the default-setting files apart
+            prefix += f"_lp{decoding['length_penalty']:g}"
         metrics_path = output_dir / f"{prefix}_metrics.json"
         predictions_path = output_dir / f"{prefix}_predictions.jsonl"
         metrics_path.write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf-8")
@@ -212,7 +223,7 @@ class CaptionTask:
         device = _device(args.device)
         decoder, vocabulary, payload = _load_trained(args, device)
         run_config = payload["run_config"]
-        decoding = _decoding_options(run_config, args.beam_size)
+        decoding = _decoding_options(run_config, args.beam_size, getattr(args, "length_penalty", None))
 
         features = _encode_image(Path(args.image), run_config["image_size"], device)
         token_ids = decoder.generate(features, **decoding)

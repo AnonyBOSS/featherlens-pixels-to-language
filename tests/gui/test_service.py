@@ -270,19 +270,20 @@ def test_app_pipeline_empty_image_and_default_length_penalty(artifacts):
     assert _classification_outputs(service, None, "ensemble", "tiny") == (None, None, "Upload a bird photo first.")
     assert _colorization_outputs(service, None) == (None, None, None, "Upload a bird photo first.")
     assert _caption_outputs(service, None, 3) == "Upload a bird photo first."
-    assert _default_length_penalty(service) == 0.7
+    assert _default_length_penalty(service) == 0.7  # the fixture checkpoint saved 0.7
 
+    # A missing checkpoint falls back to the YAML default instead of guessing from its file name.
     wide_paths = GuiModelPaths(
         bundle=artifacts["paths"].bundle,
         caption_checkpoint=Path("outputs/caption_transformer_wide/best.pt"),
         encoder_checkpoint=artifacts["paths"].encoder_checkpoint,
         encoder_sha256=artifacts["paths"].encoder_sha256,
     )
-    assert _default_length_penalty(FeatherLensService(wide_paths)) == 0.0
+    assert _default_length_penalty(FeatherLensService(wide_paths)) == 0.7
 
 
 def test_caption_switcher_and_resolve_alt_autodiscovery(artifacts, tmp_path, monkeypatch):
-    from src.gui.app import _default_length_penalty_for_choice, _resolve_paths, build_app, parse_args
+    from src.gui.app import _default_length_penalty, _resolve_paths, parse_args
 
     vocabulary = CaptionVocabulary(SPECIAL_TOKENS + ("a", "small", "bird", "with", "red", "wings"), min_freq=1)
     transformer = build_caption_decoder(
@@ -297,7 +298,7 @@ def test_caption_switcher_and_resolve_alt_autodiscovery(artifacts, tmp_path, mon
         vocabulary=vocabulary,
         training_config=CaptionTrainingConfig(),
         history=[{"epoch": 1}],
-        run_config={"image_size": 64, "beam_size": 2, "max_len": 12, "length_penalty": 0.7, "no_repeat_ngram": 3},
+        run_config={"image_size": 64, "beam_size": 2, "max_len": 12, "length_penalty": 0.0, "no_repeat_ngram": 3},
     )
 
     service = FeatherLensService(artifacts["paths"], caption_alt_checkpoint=alt_ckpt)
@@ -305,8 +306,10 @@ def test_caption_switcher_and_resolve_alt_autodiscovery(artifacts, tmp_path, mon
     statuses = service.status()
     assert statuses["Captioning decoder"] == "ready"
     assert statuses["Captioning decoder (Wide Transformer)"] == "ready"
-    assert _default_length_penalty_for_choice("Wide LSTM") == 0.7
-    assert _default_length_penalty_for_choice("Wide Transformer") == 0.0
+    # Each choice starts at its own checkpoint's saved setting, as the CLI does.
+    assert _default_length_penalty(service, "Wide LSTM") == 0.7
+    assert _default_length_penalty(service, "Wide Transformer") == 0.0
+    assert service.caption(artifacts["color"], beam_size=1, model="Wide Transformer")["decoding"]["length_penalty"] == 0.0
 
     res_lstm = service.caption(artifacts["color"], beam_size=1, model="Wide LSTM")
     res_tr = service.caption(artifacts["color"], beam_size=1, length_penalty=0.0, model="Wide Transformer")

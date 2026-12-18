@@ -18,7 +18,13 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from src.gui.service import DEFAULT_ENCODER_SHA256, FeatherLensService, GuiModelPaths, ModelUnavailable
+from src.gui.service import (
+    DEFAULT_ENCODER_SHA256,
+    DEFAULT_LENGTH_PENALTY,
+    FeatherLensService,
+    GuiModelPaths,
+    ModelUnavailable,
+)
 
 __all__ = ["build_app", "main", "parse_args"]
 
@@ -105,19 +111,19 @@ def _caption_outputs(
         return _friendly(error)
 
 
-def _default_length_penalty_for_choice(choice: str) -> float:
-    lowered = choice.lower()
-    if "wide" in lowered and ("transformer" in lowered or "transf" in lowered):
-        return 0.0
-    return 0.7
+_LENGTH_PENALTY_LABEL = "Length penalty (starts at the checkpoint's saved value; val sweep picked 0.0)"
 
 
-def _default_length_penalty(service: FeatherLensService) -> float:
-    """Use 0.0 by default for wide sweep checkpoints and 0.7 for delivered ones."""
-    checkpoint = service.paths.caption_checkpoint
-    if checkpoint is not None and "wide" in str(checkpoint).lower():
-        return 0.0
-    return _default_length_penalty_for_choice(service.caption_choices()[0])
+def _default_length_penalty(service: FeatherLensService, choice: str | None = None) -> float:
+    """The chosen checkpoint's saved length penalty, the same default the CLI uses.
+
+    Read from the checkpoint itself, not guessed from its file name, so the GUI and
+    ``python -m src.cli predict --task caption`` give the same caption by default.
+    """
+    try:
+        return service.caption_length_penalty(choice)
+    except Exception:  # noqa: BLE001  missing weights: the caption output shows that error itself
+        return DEFAULT_LENGTH_PENALTY
 
 
 def _pipeline_outputs(
@@ -145,7 +151,7 @@ def build_app(service: FeatherLensService):
     choices = service.classifier_choices()
     caption_choices = service.caption_choices()
     default_caption = caption_choices[0]
-    default_lp = _default_length_penalty(service)
+    default_lp = _default_length_penalty(service, default_caption)
     with gr.Blocks(title=_TITLE, analytics_enabled=False) as app:
         gr.Markdown(f"# {_TITLE}\n{_INTRO}")
         with gr.Accordion("Loaded models", open=False):
@@ -163,7 +169,7 @@ def build_app(service: FeatherLensService):
                         1.5,
                         value=default_lp,
                         step=0.1,
-                        label="Length penalty (0.0 = Transformer, 0.7 = LSTM)",
+                        label=_LENGTH_PENALTY_LABEL,
                     )
                     run = gr.Button("Run all three tasks", variant="primary")
                 with gr.Column():
@@ -174,7 +180,8 @@ def build_app(service: FeatherLensService):
                 gray = gr.Image(label="Grayscale input", height=320)
                 colorized = gr.Image(label="Colorized", height=320)
             notes = gr.Markdown()
-            cap_model.change(_default_length_penalty_for_choice, [cap_model], [lp], queue=False)
+            cap_model.change(lambda choice: _default_length_penalty(service, choice), [cap_model], [lp],
+                             queue=False)
             run.click(lambda *a: _pipeline_outputs(service, *a), [image, model, beam, lp, cap_model],
                       [labels, cam, gray, colorized, caption, notes], api_name="pipeline")
 
@@ -216,11 +223,12 @@ def build_app(service: FeatherLensService):
                         1.5,
                         value=default_lp,
                         step=0.1,
-                        label="Length penalty (0.0 = Transformer, 0.7 = LSTM)",
+                        label=_LENGTH_PENALTY_LABEL,
                     )
                     t_run = gr.Button("Generate caption", variant="primary")
                 t_caption = gr.Markdown(label="Caption")
-            t_model.change(_default_length_penalty_for_choice, [t_model], [t_lp], queue=False)
+            t_model.change(lambda choice: _default_length_penalty(service, choice), [t_model], [t_lp],
+                           queue=False)
             t_run.click(
                 lambda *a: _caption_outputs(service, *a),
                 [t_image, t_beam, t_lp, t_model],
