@@ -30,6 +30,8 @@ __all__ = ["GuiModelPaths", "FeatherLensService", "ModelUnavailable"]
 # The frozen encoder that produced the caption feature caches (see src/cli_tasks/caption.py).
 DEFAULT_ENCODER_SHA256 = "98731eaf05477d5b928bb78d8e8e627c5b7c094e6c60ecde8c2c7351cc00409d"
 CONFIG_DIR = Path("configs")
+# decoding.length_penalty in configs/caption_*.yaml, for a checkpoint that saved no run settings.
+DEFAULT_LENGTH_PENALTY = 0.7
 
 
 def _check_status(path: Path | None, *, require_sidecar: bool = False) -> str:
@@ -367,6 +369,11 @@ class FeatherLensService:
                 ).eval()
             return self._encoder
 
+    def caption_length_penalty(self, model: str | None = None) -> float:
+        """The length penalty saved with the chosen checkpoint, which is also the CLI default."""
+        _, _, _, run_config = self._load_caption(model)
+        return float(run_config.get("length_penalty", DEFAULT_LENGTH_PENALTY))
+
     def caption(
         self,
         image_path: str | Path,
@@ -382,7 +389,7 @@ class FeatherLensService:
             "beam_size": int(run_config.get("beam_size", 3) if beam_size is None else beam_size),
             "max_len": int(run_config.get("max_len", decoder.config.max_len)),
             "length_penalty": float(
-                run_config.get("length_penalty", 0.7) if length_penalty is None else length_penalty
+                run_config.get("length_penalty", DEFAULT_LENGTH_PENALTY) if length_penalty is None else length_penalty
             ),
             "no_repeat_ngram": int(run_config.get("no_repeat_ngram", 3)),
         }

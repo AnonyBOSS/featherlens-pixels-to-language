@@ -507,6 +507,8 @@ def main(argv=None) -> int:
         command.add_argument("--output-dir", type=Path)
         command.add_argument("--beam-size", type=int, default=None,
                              help="Beam size for caption-style task decoding")
+        command.add_argument("--length-penalty", type=float, default=None,
+                             help="Caption length penalty; default: the checkpoint's saved setting")
         command.add_argument("--allow-official-test", action="store_true",
                              help="Only for an explicitly frozen final test protocol")
         evaluate_commands.append(command)
@@ -527,6 +529,8 @@ def main(argv=None) -> int:
                          help="Optional colorized PNG output path")
     predict.add_argument("--beam-size", type=int, default=None,
                          help="Beam size for caption-style task decoding")
+    predict.add_argument("--length-penalty", type=float, default=None,
+                         help="Caption length penalty; default: the checkpoint's saved setting")
     cam.add_argument("--config", default="configs/cls.yaml")
     cam.add_argument("--image", type=Path)
     cam.add_argument("--component", help="Component name in the bundle, e.g. tiny or base")

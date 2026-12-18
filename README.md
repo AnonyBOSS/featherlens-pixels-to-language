@@ -32,19 +32,25 @@ python -m src.evaluation.colorization_metrics --baseline zero-chroma --prepared-
 
 ## Captioning Results (Official Test, 5,794 Images)
 
-Decoding settings were picked on val only (`k=3`; the extended ablation sweep picked `lp=0.0`). The sweep rows come from [`docs/models.md`](docs/models.md#extended-ablation-and-baseline-sweep); the delivered rows are the checkpoints on the team Drive.
+Every model and decoding setting was picked on val only (`k=3`; the extended ablation sweep picked `lp=0.0`). The test split itself was scored more than once, for reporting; [`docs/models.md`](docs/models.md#evaluation-protocol-and-test-split-use) lists every time. The sweep rows come from [`docs/models.md`](docs/models.md#extended-ablation-and-baseline-sweep); the delivered rows are the checkpoints on the team Drive.
 
-| Model | Params | Decoding | BLEU-1 | BLEU-4 | ROUGE-L | Unique % |
-| --- | ---: | --- | ---: | ---: | ---: | ---: |
-| Wide Transformer (`configs/caption_transformer_wide.yaml`, sweep, seed 42) | 8,182,712 | `k=3, lp=0.0` | 0.9219 | 0.6862 | 0.7571 | 3.00% |
-| Wide LSTM (Regularized, `configs/caption_lstm_tuned.yaml`, sweep, seed 42) | 4,914,104 | `k=3, lp=0.0` | 0.9205 | 0.6803 | 0.7527 | 3.76% |
-| Wide LSTM (Regularized), delivered, GUI default | 4,914,104 | `k=3, lp=0.7` | 0.9207 | 0.6801 | 0.7539 | 3.31% |
-| Transformer (`configs/caption_transformer.yaml`), delivered | 3,883,448 | `k=3, lp=0.7` | 0.9247 | 0.6775 | 0.7526 | 2.74% |
-| Constant caption (best train caption on val) | 0 | — | 0.8987 | 0.6056 | 0.7134 | 0.02% |
-| Nearest train neighbour (same frozen features) | 0 | — | 0.8831 | 0.4413 | 0.6056 | 38.47% |
-| Zero-Shot BLIP (`Salesforce/blip-image-captioning-base`) | External | `k=3` | 0.4315 | 0.0749 | 0.3295 | 25.11% |
+The headline is the mean ± standard deviation over seeds 42, 43 and 44. The last four columns are one checkpoint each (seed 42 for the sweep rows).
 
-Over seeds 42, 43 and 44 the test BLEU-4 is 0.6784 ± 0.0056 for the wide Transformer and 0.6728 ± 0.0053 for the LSTM, and the LSTM is ahead on val, so the two decoders are tied. Both beat the one-sentence constant baseline by about 0.08 BLEU-4; greedy decoding (`k=1`, 0.5951 BLEU-4) does not.
+| Model | Params | Decoding | BLEU-4, 3 seeds | ROUGE-L, 3 seeds | BLEU-1 | BLEU-4 | ROUGE-L | Unique % |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Wide Transformer (`configs/caption_transformer_wide.yaml`, sweep) | 8,182,712 | `k=3, lp=0.0` | **0.6784 ± 0.0056** | **0.7526 ± 0.0032** | 0.9219 | 0.6862 | 0.7571 | 3.00% |
+| Wide LSTM (Regularized, `configs/caption_lstm_tuned.yaml`, retrained in the sweep)¹ | 4,914,104 | `k=3, lp=0.0` | **0.6728 ± 0.0053** | **0.7491 ± 0.0026** | 0.9205 | 0.6803 | 0.7527 | 3.76% |
+| Wide LSTM (Regularized), delivered, GUI default | 4,914,104 | `k=3, lp=0.7` | — | — | 0.9207 | 0.6801 | 0.7539 | 3.31% |
+| Transformer (`configs/caption_transformer.yaml`), delivered | 3,883,448 | `k=3, lp=0.7` | — | — | 0.9247 | 0.6775 | 0.7526 | 2.74% |
+| Constant caption (best train caption on val) | 0 | — | — | — | 0.8987 | 0.6056 | 0.7134 | 0.02% |
+| Nearest train neighbour (same frozen features) | 0 | — | — | — | 0.8831 | 0.4413 | 0.6056 | 38.47% |
+| Zero-Shot BLIP (`Salesforce/blip-image-captioning-base`) | External | `k=3` | — | — | 0.4315 | 0.0749 | 0.3295 | 25.11% |
+
+¹ The sweep retrained the Wide LSTM config with seeds 42–44 so both decoders had the same protocol. Its seed-42 checkpoint (SHA-256 `9552d902…`) is not the one on Drive; the Drive and the GUI ship the delivered checkpoint in the next row, which scores almost the same.
+
+Seed 42 is the best of the three Transformer seeds, so its 0.6862 overstates a typical run; quote the mean. Over seeds the two decoders are tied, and the LSTM is ahead on val.
+
+**Read these scores against the constant baseline.** One fixed sentence written for every image ("this bird has wings that are black and has a white belly") already gets 0.6056 BLEU-4 and 0.7134 ROUGE-L on test. The learned decoders add about 0.07 BLEU-4 (3-seed means) and 0.04 ROUGE-L on top of that, and greedy decoding (`k=1`, 0.5951 BLEU-4) scores below it. CUB captions follow a common template and BLEU rewards matching it, which is also why beam search collapses onto a few sentences (3–4% unique captions). The clearer evidence that the decoders look at the image is colour: they mention 54% of the colours that at least 3 of the 10 annotators agree on (zero-shot BLIP: 9.6%), and only about 2% of their colour words are used by none of the references.
 
 ## Setup
 
@@ -80,6 +86,7 @@ python -m src.models.backbone --checkpoint classifier/tiny.pt --splits train val
 python -m src.cli train --task caption --config configs/caption_lstm_tuned.yaml --prepared-dir preparation --run-dir outputs/cap_lstm_tuned --device cuda
 python -m src.cli evaluate --task caption --checkpoint outputs/cap_lstm_tuned/best.pt --prepared-dir preparation --partition test --allow-official-test --beam-size 3 --device cuda
 python -m src.cli predict --task caption --checkpoint outputs/cap_lstm_tuned/best.pt --image path/to/bird.jpg --beam-size 3 --device cpu
+python -m src.cli predict --task caption --checkpoint outputs/caption_transformer_wide/best.pt --image path/to/bird.jpg --beam-size 3 --length-penalty 0.0 --device cpu
 python -m src.evaluation.caption_benchmark --prepared-dir preparation --partition test --allow-official-test --batch-size 32 --num-beams 3 --device cuda --output-dir outputs/cap_lstm_tuned/blip_test
 
 # Task 2 colorization (needs classifier/tiny.pt; the first train run builds outputs/cache/color_{train,val}_224.pt
@@ -120,14 +127,14 @@ Model files are too large for Git and live in the team Drive folder linked in th
 | `Task2_Colorization_Weights_For_Loay.zip` | `color_l1_frozen/best.pt` -> `outputs/color_run/best.pt` | Task 2 colorization CLI and GUI (selected L1 frozen run) |
 | `selected_caption_lstm_224.zip` | all files -> `outputs/cap_lstm_tuned/` | Task 3 delivered Wide LSTM (`lp=0.7` CLI and GUI default) |
 | `selected_caption_transformer_224.zip` | all files -> `outputs/cap_transf/` | Task 3 delivered base Transformer (`lp=0.7`) |
-| `selected_caption_transformer_wide_224.zip` | all files -> `outputs/caption_transformer_wide/` | Task 3 Wide Transformer (`configs/caption_transformer_wide.yaml`, seed 42, `lp=0.0`; `best.pt`, `best.pt.sha256`, `vocab.json`; local `--run-dir` defaults to `outputs/cap_transf_wide/`) |
+| `selected_caption_transformer_wide_224.zip` | all files -> `outputs/caption_transformer_wide/` | Task 3 Wide Transformer (`configs/caption_transformer_wide.yaml`, seed 42; `best.pt`, `best.pt.sha256`, `vocab.json`; local `--run-dir` defaults to `outputs/cap_transf_wide/`). The checkpoint saves `lp=0.7`; pass `--length-penalty 0.0` for the val-picked setting |
 | `spatial_{train,val,test}_224.pt` | `outputs/cache/` | Task 3 caption training and evaluation |
 
 `SHA256SUMS.txt` in the same folder lists digests for all Drive archives, feature caches, and `tiny.pt` (+ `tiny.pt.sha256`) (`Team18_ConvNeXt_Tiny_Base_Ensemble.zip` also carries its own internal `SHA256SUMS.json`, and each caption zip includes `best.pt.sha256`). Check with `sha256sum -c` (or `Get-FileHash` on Windows) before use.
 
 ## Graphical Interface
 
-A Gradio app runs every task on one uploaded photo: species classification with a Grad-CAM overlay (ensemble or scratch CNN), colorization of the grayscale version next to the original, and image captioning. Both the **Full pipeline** and **Captioning** tabs provide an in-app **Caption model** switcher (`Wide LSTM` / `Wide Transformer`) with the `Length penalty` slider synced automatically (`0.7` for `Wide LSTM`, `0.0` for `Wide Transformer`). All inference calls the shared CLI pipeline so results match.
+A Gradio app runs every task on one uploaded photo: species classification with a Grad-CAM overlay (ensemble or scratch CNN), colorization of the grayscale version next to the original, and image captioning. Both the **Full pipeline** and **Captioning** tabs provide an in-app **Caption model** switcher (`Wide LSTM` / `Wide Transformer`). The `Length penalty` slider starts at the chosen checkpoint's saved value, which is also the CLI default, so the GUI and `python -m src.cli predict --task caption` give the same caption for the same checkpoint. Set the slider (or pass `--length-penalty` to the CLI) to `0.0` for the val-picked setting. All inference calls the shared CLI pipeline.
 
 ```powershell
 pip install -r requirements-gui.txt

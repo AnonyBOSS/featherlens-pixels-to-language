@@ -1501,6 +1501,26 @@ def test_cli_evaluates_a_caption_checkpoint(caption_env, capsys):
     assert (caption_env.run / "captions_val_beam3_metrics.json").is_file()  # saved beside the checkpoint
 
 
+def test_cli_length_penalty_overrides_the_saved_setting(caption_env, capsys):
+    train_cli(caption_env, capsys)
+    best = caption_env.run / "best.pt"
+    output_dir = caption_env.tmp / "eval"
+
+    code, out, err = run_cli(capsys, "evaluate", "--task", "caption", "--checkpoint", best, "--partition", "val",
+                             "--beam-size", "2", "--length-penalty", "0.0", "--output-dir", output_dir)
+    assert code == 0, err
+    assert json.loads(out[-1])["decoding"]["length_penalty"] == 0.0
+    rows = read_jsonl(output_dir / "captions_val_beam2_lp0_predictions.jsonl")
+    assert {row["length_penalty"] for row in rows} == {0.0}
+    assert not (output_dir / "captions_val_beam2_metrics.json").exists()  # the saved-setting file is not overwritten
+
+    assert caption_cli._decoding_options({"beam_size": 3, "max_len": 36, "length_penalty": 0.7,
+                                          "no_repeat_ngram": 3}, None)["length_penalty"] == 0.7
+    with pytest.raises(ValueError, match="--length-penalty"):
+        caption_cli._decoding_options({"beam_size": 3, "max_len": 36, "length_penalty": 0.7,
+                                       "no_repeat_ngram": 3}, None, -0.5)
+
+
 def test_cli_caption_evaluation_opens_test_only_with_explicit_opt_in(caption_env, capsys):
     train_cli(caption_env, capsys)
     best = caption_env.run / "best.pt"
