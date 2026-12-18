@@ -134,9 +134,13 @@ class PublishedColorizer(nn.Module):
         self.generator.eval()
 
     def forward(self, encoder_input: torch.Tensor, l_norm: torch.Tensor) -> torch.Tensor:
+        # The released weights were trained in float32 and their unnormalised conv
+        # activations overflow float16, so the masked-loss pass that the evaluator runs
+        # under CUDA autocast would turn into inf/NaN. Always run them in float32.
         size = l_norm.shape[-2:]
-        lightness = F.interpolate(l_norm * 100.0, size=(self.work_size, self.work_size),
-                                  mode="bilinear", align_corners=False)
-        ab = self.generator(lightness.float())
-        ab = F.interpolate(ab, size=size, mode="bilinear", align_corners=False)
-        return (ab / 128.0).clamp(-0.999, 0.999)
+        with torch.autocast(device_type=l_norm.device.type, enabled=False):
+            lightness = F.interpolate(l_norm.float() * 100.0, size=(self.work_size, self.work_size),
+                                      mode="bilinear", align_corners=False)
+            ab = self.generator(lightness)
+            ab = F.interpolate(ab, size=size, mode="bilinear", align_corners=False)
+            return (ab / 128.0).clamp(-0.999, 0.999)

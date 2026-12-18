@@ -368,6 +368,20 @@ def test_published_colorizer_architectures_match_the_release_layout():
         PublishedColorizer("pix2pix", pretrained=False)
 
 
+def test_published_colorizers_ignore_autocast():
+    # The released ECCV16 weights reach ~1.9e5 in model7, past float16's 65504, so the
+    # evaluator's autocast masked-loss pass overflowed to inf on CUDA. The wrapper must
+    # keep the generator in float32 whatever autocast context it is called from.
+    from src.evaluation.published_colorizers import PublishedColorizer
+
+    model = PublishedColorizer("eccv16", pretrained=False).eval()
+    seen = []
+    model.generator.model1.register_forward_hook(lambda mod, inputs, out: seen.append(out.dtype))
+    with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16):
+        ab = model(None, torch.rand(1, 1, 64, 64))
+    assert seen == [torch.float32] and ab.dtype == torch.float32
+
+
 def test_cli_requires_checkpoint_or_baseline(capsys):
     with pytest.raises(SystemExit):
         cm.main(["--device", "cpu"])
