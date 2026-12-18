@@ -14,17 +14,20 @@ PyTorch project on **CUB-200-2011** exploring fine-grained bird classification f
 Ensemble validation/test metrics are full-split measurements (`1,200` / `5,794`). A separate validation-only horizontal-flip TTA check reached `91.00%`; `94%` was not reached.
 For the Scratch CNN (same `2,875,368`-parameter `ScratchClassifier`), the M1 baseline scored `50.67%` val / `47.15%` test / `46.88%` Macro-F1; M2 regularization (`configs/cls.yaml`) improved validation Top-1 by `+13.42 pp` and official test Top-1 by `+15.81 pp` (`+15.94 pp` Macro-F1).
 
-## Colorization Results (Official Test, 5,794 Images, Photo Area Only)
+## Colorization Results (Official Test, 5,794 Images)
 
-| Model | Params (trainable) | Content PSNR ↑ | Content SSIM ↑ | Content MAE (0–255) ↓ | Lab L1 ↓ | Reference |
-| --- | ---: | ---: | ---: | ---: | ---: | --- |
-| `ConvNeXtColorizer` (frozen `tiny.pt` + High-Res `L` skip, L1, epoch 15) | 36,763,266 (8,944,674) | 24.54 dB | 0.9341 | 11.55 | 0.0668 | [`docs/models.md`](docs/models.md#3-task-2-image-colorization) |
-| Zero-Chroma baseline (`ab = 0`, i.e. the grayscale input) | 0 | 22.80 dB | 0.9256 | 14.94 | 0.0884 | [`docs/models.md`](docs/models.md#3-task-2-image-colorization) |
+| Model | Params (trainable) | Content PSNR ↑ | Content SSIM ↑ | Content MAE (0–255) ↓ | Lab L1 ↓ | Full-canvas PSNR ↑ | Reference |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `ConvNeXtColorizer` (frozen `tiny.pt` + High-Res `L` skip, L1, epoch 15) | 36,763,266 (8,944,674) | **24.54 dB** | **0.9341** | **11.55** | **0.0668** | **25.86 dB** | [`docs/models.md`](docs/models.md#3-task-2-image-colorization) |
+| Zero-Chroma baseline (`ab = 0`, i.e. the grayscale input) | 0 | 22.80 dB | 0.9256 | 14.94 | 0.0884 | 24.14 dB | [`docs/models.md`](docs/models.md#3-task-2-image-colorization) |
+| Zhang et al. SIGGRAPH17 (released weights, no hints, same rows and metrics) | 34,187,027 | 23.87 dB | 0.9288 | 12.20 | 0.0695 | 25.21 dB | [`docs/models.md`](docs/models.md#3-task-2-image-colorization) |
+| Zhang et al. ECCV16 (released weights, same rows and metrics) | 32,236,011 | 21.72 dB | 0.9145 | 15.40 | 0.0886 | 23.03 dB | [`docs/models.md`](docs/models.md#3-task-2-image-colorization) |
 
-The ConvNeXtColorizer row is the checkpoint selected on validation and scored once on the official test split (reported with PR #25). The Zero-Chroma row is the benchmark floor: it reproduces lightness exactly, so a useful colorizer must beat it on the same rows with the same metrics. The colorizer does on all four: +1.74 dB PSNR, +0.0085 SSIM, 3.39 lower MAE and 0.0216 lower Lab L1. To reproduce the baseline row:
+"Content" scores cover the photo area only; "full canvas" includes the white padding. The ConvNeXtColorizer row is the checkpoint picked on validation from the L1/MSE and frozen/partial ablations (frozen L1 was best on every val metric) and scored once on the official test split. The Zero-Chroma row is the benchmark floor: it reproduces lightness exactly, so a useful colorizer must beat it on the same rows with the same metrics. Ours does on every metric (+1.74 dB PSNR, +0.0085 SSIM, 3.39 lower MAE, 0.0216 lower Lab L1), and it also beats both published Zhang et al. colorizers run on the same rows (SIGGRAPH17 by 0.67 dB content PSNR). To reproduce a benchmark row:
 
 ```powershell
 python -m src.evaluation.colorization_metrics --baseline zero-chroma --prepared-dir preparation --split test --allow-official-test --device cpu --output-dir outputs/color_bench --no-save-images
+# --baseline eccv16 / siggraph17 score Zhang et al.'s released models the same way
 ```
 
 ## Captioning Results (Official Test, 5,794 Images, `k=3`)

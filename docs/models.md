@@ -151,22 +151,38 @@ The grid vs. random search study tuned LDA shrinkage in `[0.03, 0.95]` (`8` tria
 
 The Task 2 model (`ConvNeXtColorizer`) pairs the frozen `tiny.pt` ConvNeXt-Tiny backbone (`encoder[1,3,5,7]` multi-scale maps `s1`–`s4` at 224×224) with a full-resolution `L` skip stem and a 5-stage bilinear + GroupNorm/GELU U-Net decoder predicting scaled CIE `Lab` chrominance `(a*, b*) / 128` in `(-1, 1)`. It has `36,763,266` parameters, of which `8,944,674` are trained (the encoder stays frozen).
 
-The frozen L1 checkpoint from epoch 15 was selected on validation (`1,200` images) and scored once on the official test split (`5,794` images). Scores cover the photo area only, excluding the white padding added by `fit` geometry:
+**Ablations (picked on validation, `1,200` images).** The plan's two Task 2 ablations, loss type and encoder freezing, were all trained with the same recipe and scored with the same code. The frozen L1 run is best on every metric, so it is the selected checkpoint:
 
-| Model | Params (trainable) | Content PSNR ↑ | Content MAE (0–255) ↓ | Content SSIM ↑ | Content Lab L1 ↓ |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `ConvNeXtColorizer` (frozen `tiny.pt`, L1, epoch 15) | 36,763,266 (8,944,674) | 24.54 dB | 11.55 | 0.9341 | 0.0668 |
-| `Zero-Chroma (ab=0)` baseline | 0 | 22.80 dB | 14.94 | 0.9256 | 0.0884 |
+| Run | Loss | Encoder | Best epoch | Content PSNR ↑ | Content SSIM ↑ | Content MAE ↓ | Lab L1 ↓ | Full PSNR ↑ | Full MAE ↓ |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `color_l1_frozen` (selected) | L1 | frozen | 15 | **24.66** | **0.9351** | **11.45** | **0.0660** | **25.91** | **8.76** |
+| `color_l1_partial` | L1 | `encoder[6,7]` fine-tuned | 23 | 24.61 | 0.9346 | 11.62 | 0.0668 | 25.88 | 8.81 |
+| `color_mse_frozen` | MSE | frozen | 17 | 24.52 | 0.9329 | 11.62 | 0.0669 | 25.73 | 9.10 |
+
+L1 beats MSE (+0.14 dB content PSNR, 0.0025 lower full-canvas Lab L1): MSE pulls uncertain feathers toward the average colour, which is the expected sepia effect. Fine-tuning the last two encoder stages does not help (−0.05 dB) and would stop `tiny.pt` from being shared with Task 3, so the encoder stays frozen.
+
+**Official test (`5,794` images), scored once after selection.** "Content" covers the photo area only; "full" is the whole padded 224×224 canvas, whose white padding is easy and lifts every score:
+
+| Model | Params (trainable) | Content PSNR ↑ | Content SSIM ↑ | Content MAE (0–255) ↓ | Content Lab L1 ↓ | Full PSNR ↑ | Full MAE ↓ | Full Lab L1 ↓ |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `ConvNeXtColorizer` (frozen `tiny.pt`, L1, epoch 15) | 36,763,266 (8,944,674) | **24.54 dB** | **0.9341** | **11.55** | **0.0668** | **25.86 dB** | **8.70** | **0.0506** |
+| `Zero-Chroma (ab=0)` baseline | 0 | 22.80 dB | 0.9256 | 14.94 | 0.0884 | 24.14 dB | 11.05 | 0.0654 |
+| Zhang et al. ECCV16 (released weights) | 32,236,011 | 21.72 dB | 0.9145 | 15.40 | 0.0886 | 23.03 dB | 11.61 | 0.0674 |
+| Zhang et al. SIGGRAPH17 (released weights, no user hints) | 34,187,027 | 23.87 dB | 0.9288 | 12.20 | 0.0695 | 25.21 dB | 9.09 | 0.0519 |
+
+Validation shows the same order (content PSNR: ours 24.66, SIGGRAPH17 23.88, zero-chroma 22.94, ECCV16 21.69 dB).
 
 **Why these metrics.** PSNR and MAE measure per-pixel color error in RGB (higher PSNR and lower MAE are better), SSIM measures whether local structure and contrast survive the round trip through `Lab`, and Lab L1 is the error on the two chroma channels the model actually predicts.
 
-**Benchmark.** The zero-chroma baseline returns the grayscale input unchanged (`ab = 0`), so it already gets lightness exactly right; the gap between it and the model is the color the model adds. It is scored with exactly the same rows, padding mask and metric code as the trained checkpoint. On the official test split the colorizer beats it on every metric (+1.74 dB PSNR, 3.39 lower MAE, +0.0085 SSIM, 0.0216 lower Lab L1). Reproduce the baseline row with:
+**Benchmark.** The zero-chroma baseline returns the grayscale input unchanged (`ab = 0`), so it already gets lightness exactly right; the gap between it and the model is the color the model adds. The published colorizers of Zhang et al. (`src/evaluation/published_colorizers.py`) are re-implemented layer for layer and load the authors' released weights with a strict state-dict check (ECCV16 `colorization_release_v2-9b330a0b.pth`, SIGGRAPH17 `siggraph17-df00044c.pth`). As in the authors' demo, `L` is resized to 256×256, colorized in float32, and the predicted `ab` is resized back and paired with the original `L`; rows, padding mask and metric code are exactly the ones used for our checkpoint. ECCV16 lands below the grayscale floor on PSNR: it was trained with a classification loss to produce vivid colours, and a vivid wrong colour costs more pixel error than no colour. SIGGRAPH17, run without user hints, is the strongest outside reference (+1.07 dB over zero-chroma on test). Our model, trained on CUB itself with about a quarter of its trainable parameters (8.9M vs 34.2M; SIGGRAPH17 was trained on ImageNet), beats it on every metric: +0.67 dB content PSNR, +0.0053 SSIM, 0.65 lower MAE, 0.0027 lower Lab L1, and +0.65 dB on the full canvas. Reproduce the benchmark rows with:
 
 ```powershell
-python -m src.evaluation.colorization_metrics --baseline zero-chroma --prepared-dir preparation --split test --allow-official-test --device cpu --output-dir outputs/color_bench --no-save-images
+python -m src.evaluation.colorization_metrics --baseline zero-chroma --prepared-dir preparation --split test --allow-official-test --device cuda --output-dir outputs/bench_zero --no-save-images
+python -m src.evaluation.colorization_metrics --baseline eccv16 --prepared-dir preparation --split test --allow-official-test --device cuda --output-dir outputs/bench_eccv16 --no-save-images
+python -m src.evaluation.colorization_metrics --baseline siggraph17 --prepared-dir preparation --split test --allow-official-test --device cuda --output-dir outputs/bench_siggraph17 --no-save-images
 ```
 
-Published colorizers such as Zhang et al. ECCV16 / SIGGRAPH17 (`richzhang/colorization`) are not wired in: comparing against them fairly needs their weights run on this same split and metric code, which this repository does not ship.
+All rows above come from `notebooks/kaggle_colorization_benchmark.ipynb` (one T4 run, ~22 minutes).
 
 ---
 

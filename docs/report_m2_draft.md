@@ -59,9 +59,9 @@ different backbone, and it lets the captioners run from a cached feature file.
 
 | Task | Experiment | What changed | Picked on | Result |
 | --- | --- | --- | --- | --- |
-| 2 | L1 vs MSE | loss, encoder frozen | val content PSNR | L1 frozen 24.66 dB vs MSE frozen 24.52 dB **(Kaggle re-run)** |
-| 2 | Frozen vs partial fine-tune | unfreeze `encoder[6,7]`, L1 | val content PSNR | frozen 24.66 dB vs partial 24.61 dB **(Kaggle re-run)** |
-| 3 | Transformer size and regularisation | base, wide, wide-reg, wide-reg without label smoothing | val loss | *pending* |
+| 2 | L1 vs MSE | loss, encoder frozen | val content PSNR | L1 24.66 dB vs MSE 24.52 dB; L1 also better on SSIM, MAE, Lab L1 and full canvas |
+| 2 | Frozen vs partial fine-tune | unfreeze `encoder[6,7]`, L1 | val content PSNR | frozen 24.66 dB vs partial 24.61 dB; fine-tuning does not help |
+| 3 | Transformer size and regularisation | base (3.88M), wide, wide-reg, wide-reg without label smoothing (8.18M each) | unsmoothed val loss | wide 1.7993 < base 1.8249 < wide-reg 1.8476 < wide-reg no-LS 1.8512; wide picked |
 | 3 | Beam width × length penalty | `k ∈ {1,3,5}`, `lp ∈ {0.0, 0.7, 1.0, 1.3}` | val BLEU-4 | *pending* |
 | 3 | Seeds | Transformer and tuned LSTM at seeds 42, 43, 44 | — | *pending* |
 | 3 | Vocabulary `min_freq` | 1, 2, 3, 5 | val BLEU-4 | *pending* (extras notebook) |
@@ -112,8 +112,10 @@ Task 2, official test (5,794 images), selected L1 frozen checkpoint:
 
 | Model | Content PSNR | Content SSIM | Content MAE | Lab L1 | Full PSNR | Full MAE |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| ConvNeXtColorizer | 24.54 | 0.9341 | 11.55 | 0.0668 | *pending* | *pending* |
-| Zero-chroma (`ab = 0`) | 22.80 | 0.9256 | 14.94 | 0.0884 | *pending* | *pending* |
+| ConvNeXtColorizer | 24.54 | 0.9341 | 11.55 | 0.0668 | 25.86 | 8.70 |
+| Zero-chroma (`ab = 0`) | 22.80 | 0.9256 | 14.94 | 0.0884 | 24.14 | 11.05 |
+| Zhang et al. ECCV16 | 21.72 | 0.9145 | 15.40 | 0.0886 | 23.03 | 11.61 |
+| Zhang et al. SIGGRAPH17 (no hints) | 23.87 | 0.9288 | 12.20 | 0.0695 | 25.21 | 9.09 |
 
 Task 3, delivered checkpoints, `k = 3, lp = 0.7` (re-measured with the fixed beam search):
 
@@ -142,7 +144,7 @@ coincidence; BLEU-2..4 differ (review F9).
 | Task | Ours | Reference points on the same rows and metric code |
 | --- | --- | --- |
 | 1 | Ensemble 90.30% test top-1 | Bilinear CNN 84.1%, DFL-CNN 87.4%, TransFG 91.7% (published) |
-| 2 | ConvNeXtColorizer | zero-chroma floor; Zhang et al. ECCV16 and SIGGRAPH17 with their released weights (`src/evaluation/published_colorizers.py`) *pending* |
+| 2 | ConvNeXtColorizer 24.54 dB content PSNR (test) | zero-chroma 22.80 dB; Zhang et al. SIGGRAPH17 23.87 dB and ECCV16 21.72 dB with their released weights, same rows and metric code (`src/evaluation/published_colorizers.py`) |
 | 3 | Transformer, LSTM | zero-shot BLIP (0.4315 BLEU-1, 0.0749 BLEU-4 on test); constant-caption and nearest-neighbour baselines *pending* |
 
 BLIP writes short generic captions in a different style from CUB's, so its BLEU is low
