@@ -321,14 +321,22 @@ Note on older LSTM checkpoints (`run_config: None` prior to PR #26): `python -m 
 
 | Artifact | Purpose | Verified SHA-256 |
 | --- | --- | --- |
-| `selected_caption_lstm_224.zip` | Archived Wide LSTM (Reg) + BLIP test + plots | `ae006077eca0420c0a81f3a89f36deb40acd26ea651b62e1fc2a912431a90aca` |
-| `selected_caption_transformer_224.zip` | Archived Transformer checkpoint + val/test evals | `d378af19fae98e3d09945ee2504af2c4c691f267cc82ff0d6f61f2406df67bd5` |
+| `Team18_ConvNeXt_Tiny_Base_Ensemble.zip` | Task 1 ConvNeXt-Tiny + ConvNeXt-V2 Base ensemble archive | `4917d39d7f350f10381e9e0ff9cdd3e8561cdf84a2d849db3f7ca7787e1b55c5` |
+| `classifier/bundle.json` | Task 1 ensemble manifest (inside ensemble zip; requires `.sha256` sidecar) | `216def13eef7b59fc4cea75a82f20089d71bceece8ebcd7bd0d3c780e1f9e94c` |
+| `classifier/base.pt` | Fine-tuned / Ridge-head ConvNeXt-V2 Base ensemble component (requires `.sha256` sidecar) | `fe85dc8adc5c65ab07823ea5be20dce0d354ae659deb32ffa4b32239a831e070` |
+| `classifier/tiny.pt` | Shared ConvNeXt-Tiny encoder (`predict`, colorization, ensemble; requires `.sha256` sidecar) | `98731eaf05477d5b928bb78d8e8e627c5b7c094e6c60ecde8c2c7351cc00409d` |
+| `selected_scratch_resnet_224.zip` | Archived M2 Scratch CNN (`selected_scratch_resnet_224/model.pt` SHA-256 `f8216c2e...`) | `d401b1a210a28db9066760de901b7363c666ed8a71d7533d1f6475dc91e20c3d` |
+| `selected_resnet50_320.zip` | Archived iNaturalist2021 ResNet-50 320px comparison (`selected_resnet50_320/model.pt`) | `94a7bfd291661ec4264fef18e3111188c6c497b1dd49bf675ee62f377518e553` |
+| `selected_resnet50_320/model.pt` | iNaturalist2021 ResNet-50 320px LDA checkpoint | `fcb1e22360fb802da312b9075797d5ada8f8250f975769b1cba3b48211f185c8` |
+| `Task2_Colorization_Weights_For_Loay.zip` | Task 2 colorization archive (`color_l1_frozen`, `color_l1_partial`, `color_mse_frozen`) | `3aac78fecf320b7d626100376335f8f28e19782b6cdb5c2726b698ecb4fbf5d5` |
+| `color_l1_frozen/best.pt` | Selected Task 2 colorization checkpoint (`outputs/color_run/best.pt`) | `4ece8e218940becb8361fbf2bc5ac1b4e791ec301ae0c9170c9ab7108238ef12` |
+| `selected_caption_lstm_224.zip` | Archived delivered Wide LSTM (Reg) + BLIP test + plots | `ae006077eca0420c0a81f3a89f36deb40acd26ea651b62e1fc2a912431a90aca` |
+| `selected_caption_transformer_224.zip` | Archived delivered Transformer checkpoint + val/test evals | `d378af19fae98e3d09945ee2504af2c4c691f267cc82ff0d6f61f2406df67bd5` |
 | `outputs/caption_transformer_wide/best.pt` | Wide Transformer, wide-decoder sweep, seed 42 (ep 18); on team Drive (requires `best.pt.sha256` sidecar) | `48cf995d688f2e92c4ecdd1be679552102efe733d35762a6f4f26a4628849898` |
 | `outputs/caption_lstm_tuned/best.pt` | Wide LSTM (Reg) from extended sweep, seed 42; on team Drive (requires `best.pt.sha256` sidecar) | `9552d902a9e4ab752f248c1d5c6dd2d309607c91c5ff69980bc4ec178a8930ff` |
-| `lstm/best.pt` | Wide LSTM (Reg) selected checkpoint (ep 19) | `9ba0870a1274666956025ebf8301dfb26faa7c1576beb3e8451569915961115d` |
-| `transformer/best.pt` | Transformer selected checkpoint (ep 25) | `8eabeec73f801c1fc0edda77b7dee29a077b785d4ff1d3d63d415316a9f5d863` |
+| `selected_caption_lstm_224.zip` -> `best.pt` | Delivered Wide LSTM (Reg) checkpoint at archive root (`outputs/cap_lstm_tuned/best.pt`, ep 19; requires `.sha256` sidecar) | `9ba0870a1274666956025ebf8301dfb26faa7c1576beb3e8451569915961115d` |
+| `selected_caption_transformer_224.zip` -> `best.pt` | Delivered Transformer checkpoint at archive root (`outputs/cap_transf/best.pt`, ep 25; requires `.sha256` sidecar) | `8eabeec73f801c1fc0edda77b7dee29a077b785d4ff1d3d63d415316a9f5d863` |
 | `vocab.json` | Shared 1,976-token train-only vocabulary | `b1b29e739dd97ec20053cc4a081dbf3d465677c43cfd60a339c2f1027f30bf84` |
-| `classifier/tiny.pt` | Frozen ConvNeXt-Tiny backbone for `predict` | `98731eaf05477d5b928bb78d8e8e627c5b7c094e6c60ecde8c2c7351cc00409d` |
 | `outputs/cache/spatial_train_224.pt` | Cached FP16 `[4794, 49, 768]` train tokens | `4b827a2c59c9926ffb103f6cd0d4b85e356ec26158a574fc7f730e5b1aa90592` |
 | `outputs/cache/spatial_val_224.pt` | Cached FP16 `[1200, 49, 768]` val tokens | `c74b0483bda3c6c4f0e381cf5eb296718fec3b766be6df0a035ea0c536844c36` |
 | `outputs/cache/spatial_test_224.pt` | Cached FP16 `[5794, 49, 768]` test tokens | `4627ef49ec3b163a2ee8ae5ad88700d8c96c08a9bb16ffc15033fc96989ec2c6` |
