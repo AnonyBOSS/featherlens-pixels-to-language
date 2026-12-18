@@ -157,16 +157,16 @@ def build_app(service: FeatherLensService):
                         1.5,
                         value=default_lp,
                         step=0.1,
-                        label="Length penalty (0.0 = wide sweep, 0.7 = delivered)",
+                        label="Length penalty (0.0 = Transformer, 0.7 = LSTM)",
                     )
                     run = gr.Button("Run all three tasks", variant="primary")
                 with gr.Column():
                     labels = gr.Label(num_top_classes=5, label="Species (top 5)")
                     caption = gr.Markdown(label="Caption")
             with gr.Row():
-                cam = gr.Image(label="Grad-CAM")
-                gray = gr.Image(label="Grayscale input")
-                colorized = gr.Image(label="Colorized")
+                cam = gr.Image(label="Grad-CAM", height=320)
+                gray = gr.Image(label="Grayscale input", height=320)
+                colorized = gr.Image(label="Colorized", height=320)
             notes = gr.Markdown()
             cap_model.change(_default_length_penalty_for_choice, [cap_model], [lp], queue=False)
             run.click(lambda *a: _pipeline_outputs(service, *a), [image, model, beam, lp, cap_model],
@@ -210,7 +210,7 @@ def build_app(service: FeatherLensService):
                         1.5,
                         value=default_lp,
                         step=0.1,
-                        label="Length penalty (0.0 = wide sweep, 0.7 = delivered)",
+                        label="Length penalty (0.0 = Transformer, 0.7 = LSTM)",
                     )
                     t_run = gr.Button("Generate caption", variant="primary")
                 t_caption = gr.Markdown(label="Caption")
