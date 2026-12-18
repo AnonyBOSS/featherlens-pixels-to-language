@@ -297,7 +297,7 @@ Our decoders rarely name a wrong colour, but they name only about half of the co
 Reproduce one row of the test table (the evaluate CLI uses the checkpoint's saved decoding settings, so pass the picked ones through the sweep command):
 
 ```powershell
-# Uses the extracted Kaggle archive path; local training via configs/caption_transformer_wide.yaml writes outputs/cap_transf_wide/best.pt
+# Unpack selected_caption_transformer_wide_224.zip -> outputs/caption_transformer_wide/ (local training via configs/caption_transformer_wide.yaml writes outputs/cap_transf_wide/best.pt)
 python -m src.evaluation.caption_analysis sweep --checkpoint outputs/caption_transformer_wide/best.pt --partition test --allow-official-test --prepared-dir preparation --beam-sizes 3 --length-penalties 0.0 --output-dir outputs/test_transformer
 python -m src.evaluation.caption_analysis baselines --partitions val test --allow-official-test --prepared-dir preparation
 ```
@@ -332,8 +332,10 @@ Note on older LSTM checkpoints (`run_config: None` prior to PR #26): `python -m 
 | `color_l1_frozen/best.pt` | Selected Task 2 colorization checkpoint (`outputs/color_run/best.pt`) | `4ece8e218940becb8361fbf2bc5ac1b4e791ec301ae0c9170c9ab7108238ef12` |
 | `selected_caption_lstm_224.zip` | Archived delivered Wide LSTM (Reg) + BLIP test + plots | `ae006077eca0420c0a81f3a89f36deb40acd26ea651b62e1fc2a912431a90aca` |
 | `selected_caption_transformer_224.zip` | Archived delivered Transformer checkpoint + val/test evals | `d378af19fae98e3d09945ee2504af2c4c691f267cc82ff0d6f61f2406df67bd5` |
-| `outputs/caption_transformer_wide/best.pt` | Wide Transformer, wide-decoder sweep, seed 42 (ep 18); on team Drive (requires `best.pt.sha256` sidecar) | `48cf995d688f2e92c4ecdd1be679552102efe733d35762a6f4f26a4628849898` |
-| `outputs/caption_lstm_tuned/best.pt` | Wide LSTM (Reg) from extended sweep, seed 42; on team Drive (requires `best.pt.sha256` sidecar) | `9552d902a9e4ab752f248c1d5c6dd2d309607c91c5ff69980bc4ec178a8930ff` |
+| `selected_caption_transformer_wide_224.zip` | Wide Transformer sweep archive (`best.pt`, `best.pt.sha256`, `vocab.json` -> `outputs/caption_transformer_wide/`) | `1c19629b8b655d83fec2a891469f67bdab69ab7ccb10a02c0d8737f60000ae9b` |
+| `selected_caption_transformer_wide_224.zip` -> `best.pt` | Wide Transformer, wide-decoder sweep, seed 42 (ep 18; `outputs/caption_transformer_wide/best.pt`, requires `best.pt.sha256` sidecar) | `48cf995d688f2e92c4ecdd1be679552102efe733d35762a6f4f26a4628849898` |
+| `selected_caption_lstm_sweep_224.zip` | Wide LSTM (Reg) extended-sweep archive (`best.pt`, `best.pt.sha256`, `vocab.json` -> `outputs/caption_lstm_tuned/`) | `4f90f184bd009bc5f365ed272992ff31ffde284cd93629ac4071f4aefffc2cc3` |
+| `selected_caption_lstm_sweep_224.zip` -> `best.pt` | Wide LSTM (Reg) from extended sweep, seed 42 (ep 19; `outputs/caption_lstm_tuned/best.pt`, requires `best.pt.sha256` sidecar) | `9552d902a9e4ab752f248c1d5c6dd2d309607c91c5ff69980bc4ec178a8930ff` |
 | `selected_caption_lstm_224.zip` -> `best.pt` | Delivered Wide LSTM (Reg) checkpoint at archive root (`outputs/cap_lstm_tuned/best.pt`, ep 19; requires `.sha256` sidecar) | `9ba0870a1274666956025ebf8301dfb26faa7c1576beb3e8451569915961115d` |
 | `selected_caption_transformer_224.zip` -> `best.pt` | Delivered Transformer checkpoint at archive root (`outputs/cap_transf/best.pt`, ep 25; requires `.sha256` sidecar) | `8eabeec73f801c1fc0edda77b7dee29a077b785d4ff1d3d63d415316a9f5d863` |
 | `vocab.json` | Shared 1,976-token train-only vocabulary | `b1b29e739dd97ec20053cc4a081dbf3d465677c43cfd60a339c2f1027f30bf84` |
