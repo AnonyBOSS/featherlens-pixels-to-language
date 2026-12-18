@@ -13,6 +13,7 @@ import torch
 from src import cli
 from src.data.colorization import (
     CachedColorizationDataset,
+    colorization_cache_ids,
     CubColorizationDataset,
     export_colorization_cache,
     lab_to_rgb,
@@ -177,3 +178,30 @@ def test_cached_dataset_and_batch_prep(tmp_path):
     assert ready["ab_target"].shape == (2, 2, 224, 224)
     assert ready["content_mask"].shape == (2, 1, 224, 224)
 
+
+
+def test_colorization_cache_is_checked_against_its_hash_and_the_manifest(tmp_path):
+    source = SimpleNamespace(
+        spec=_SOURCES["train"],
+        dataset=[{"image": _png_ref((200, 50, 50))}, {"image": _png_ref((50, 50, 200))}],
+    )
+    manifest = [
+        {"partition": "train", "eligible": True, "source_row": 1, "image_id": "img_1"},
+        {"partition": "train", "eligible": True, "source_row": 0, "image_id": "img_0"},
+        {"partition": "val", "eligible": True, "source_row": 2, "image_id": "img_2"},
+    ]
+    cache_path = export_colorization_cache(
+        source, manifest, partition="train", image_size=32, output_path=tmp_path / "color_train_32.pt"
+    )
+    assert colorization_cache_ids(manifest, "train") == ["img_0", "img_1"]
+    assert (tmp_path / "color_train_32.pt.sha256").is_file()
+    ds = CachedColorizationDataset(cache_path, expected_image_ids=["img_0", "img_1"], image_size=32)
+    assert ds.image_ids == ["img_0", "img_1"]
+
+    with pytest.raises(ValueError, match="different images"):
+        CachedColorizationDataset(cache_path, expected_image_ids=["img_0"])
+    with pytest.raises(ValueError, match="built for"):
+        CachedColorizationDataset(cache_path, image_size=224)
+    cache_path.write_bytes(cache_path.read_bytes() + b"stale")
+    with pytest.raises(ValueError, match="sha256"):
+        CachedColorizationDataset(cache_path)

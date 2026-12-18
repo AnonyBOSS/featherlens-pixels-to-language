@@ -7,32 +7,44 @@ PyTorch project on **CUB-200-2011** exploring fine-grained bird classification f
 | Model | Val Top-1 | Test Top-1 | Macro F1 (Test) | Reference |
 | --- | ---: | ---: | ---: | --- |
 | ConvNeXt-Tiny + ConvNeXt-V2 Base ensemble (50/50 prob. avg) | 90.92% | 90.30% | 90.12% | [`docs/models.md`](docs/models.md#1-convnext-ensemble-9030-test-top-1) |
+| ConvNeXt-Tiny alone (`tiny.pt`, shared encoder for Tasks 2 and 3) | — | 88.89% | 88.79% | M1 report (frozen M1 component) |
 | iNaturalist2021 ResNet-50 (320px LDA head refit) | 87.92% | 87.54% | 87.62% | [`docs/models.md`](docs/models.md#2-inaturalist-resnet-50-8754-test-top-1) |
 | Scratch CNN (M2 Regularized, `2,875,368` params) | 64.08% | 62.96% | 62.82% | [`docs/models.md`](docs/models.md#scratch-cnn-6296-test-top-1) · [`progress`](docs/classification_training_progress.md) |
 
 Ensemble validation/test metrics are full-split measurements (`1,200` / `5,794`). A separate validation-only horizontal-flip TTA check reached `91.00%`; `94%` was not reached.
 For the Scratch CNN (same `2,875,368`-parameter `ScratchClassifier`), the M1 baseline scored `50.67%` val / `47.15%` test / `46.88%` Macro-F1; M2 regularization (`configs/cls.yaml`) improved validation Top-1 by `+13.42 pp` and official test Top-1 by `+15.81 pp` (`+15.94 pp` Macro-F1).
 
-## Colorization Results (Official Test, 5,794 Images, Photo Area Only)
+## Colorization Results (Official Test, 5,794 Images)
 
-| Model | Params (trainable) | Content PSNR ↑ | Content SSIM ↑ | Content MAE (0–255) ↓ | Lab L1 ↓ | Reference |
-| --- | ---: | ---: | ---: | ---: | ---: | --- |
-| `ConvNeXtColorizer` (frozen `tiny.pt` + High-Res `L` skip, L1, epoch 15) | 36,763,266 (8,944,674) | 24.54 dB | 0.9341 | 11.55 | 0.0668 | [`docs/models.md`](docs/models.md#3-task-2-image-colorization) |
-| Zero-Chroma baseline (`ab = 0`, i.e. the grayscale input) | 0 | 22.80 dB | 0.9256 | 14.94 | 0.0884 | [`docs/models.md`](docs/models.md#3-task-2-image-colorization) |
+| Model | Params (trainable) | Content PSNR ↑ | Content SSIM ↑ | Content MAE (0–255) ↓ | Lab L1 ↓ | Full-canvas PSNR ↑ | Reference |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `ConvNeXtColorizer` (frozen `tiny.pt` + High-Res `L` skip, L1, epoch 15) | 36,763,266 (8,944,674) | **24.54 dB** | **0.9341** | **11.55** | **0.0668** | **25.86 dB** | [`docs/models.md`](docs/models.md#3-task-2-image-colorization) |
+| Zero-Chroma baseline (`ab = 0`, i.e. the grayscale input) | 0 | 22.80 dB | 0.9256 | 14.94 | 0.0884 | 24.14 dB | [`docs/models.md`](docs/models.md#3-task-2-image-colorization) |
+| Zhang et al. SIGGRAPH17 (released weights, no hints, same rows and metrics) | 34,187,027 | 23.87 dB | 0.9288 | 12.20 | 0.0695 | 25.21 dB | [`docs/models.md`](docs/models.md#3-task-2-image-colorization) |
+| Zhang et al. ECCV16 (released weights, same rows and metrics) | 32,236,011 | 21.72 dB | 0.9145 | 15.40 | 0.0886 | 23.03 dB | [`docs/models.md`](docs/models.md#3-task-2-image-colorization) |
 
-The ConvNeXtColorizer row is the checkpoint selected on validation and scored once on the official test split (reported with PR #25). The Zero-Chroma row is the benchmark floor: it reproduces lightness exactly, so a useful colorizer must beat it on the same rows with the same metrics. The colorizer does on all four: +1.74 dB PSNR, +0.0085 SSIM, 3.39 lower MAE and 0.0216 lower Lab L1. To reproduce the baseline row:
+"Content" scores cover the photo area only; "full canvas" includes the white padding. The ConvNeXtColorizer row is the checkpoint picked on validation from the L1/MSE and frozen/partial ablations (frozen L1 was best on every val metric) and scored once on the official test split. The Zero-Chroma row is the benchmark floor: it reproduces lightness exactly, so a useful colorizer must beat it on the same rows with the same metrics. Ours does on every metric (+1.74 dB PSNR, +0.0085 SSIM, 3.39 lower MAE, 0.0216 lower Lab L1), and it also beats both published Zhang et al. colorizers run on the same rows (SIGGRAPH17 by 0.67 dB content PSNR). To reproduce a benchmark row:
 
 ```powershell
 python -m src.evaluation.colorization_metrics --baseline zero-chroma --prepared-dir preparation --split test --allow-official-test --device cpu --output-dir outputs/color_bench --no-save-images
+# --baseline eccv16 / siggraph17 score Zhang et al.'s released models the same way
 ```
 
-## Captioning Results (Official Test, 5,794 Images, `k=3`)
+## Captioning Results (Official Test, 5,794 Images)
 
-| Model | Params | BLEU-1 | BLEU-4 | ROUGE-L | Unique % | Reference |
-| --- | ---: | ---: | ---: | ---: | ---: | --- |
-| Wide LSTM (Regularized, `configs/caption_lstm_tuned.yaml`) | 4,914,104 | 0.9207 | 0.6801 | 0.7539 | 3.31% | [`docs/models.md`](docs/models.md#4-task-3-image-captioning) |
-| Transformer (`configs/caption_transformer.yaml`) | 3,883,448 | 0.9247 | 0.6775 | 0.7526 | 2.74% | [`docs/models.md`](docs/models.md#4-task-3-image-captioning) |
-| Zero-Shot BLIP (`Salesforce/blip-image-captioning-base`) | External | 0.4315 | 0.0749 | 0.3295 | 25.11% | [`docs/models.md`](docs/models.md#4-task-3-image-captioning) |
+Decoding settings were picked on val only (`k=3`; the review re-run picked `lp=0.0`). The re-run rows come from the Dec 18 Kaggle re-run in [`docs/models.md`](docs/models.md#review-re-run-kaggle-t4-dec-18); the delivered rows are the checkpoints on the team Drive.
+
+| Model | Params | Decoding | BLEU-1 | BLEU-4 | ROUGE-L | Unique % |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| Wide Transformer (`configs/caption_transformer_wide.yaml`, re-run, seed 42) | 8,182,712 | `k=3, lp=0.0` | 0.9219 | 0.6862 | 0.7571 | 3.00% |
+| Wide LSTM (Regularized, `configs/caption_lstm_tuned.yaml`, re-run, seed 42) | 4,914,104 | `k=3, lp=0.0` | 0.9205 | 0.6803 | 0.7527 | 3.76% |
+| Wide LSTM (Regularized), delivered, GUI default | 4,914,104 | `k=3, lp=0.7` | 0.9207 | 0.6801 | 0.7539 | 3.31% |
+| Transformer (`configs/caption_transformer.yaml`), delivered | 3,883,448 | `k=3, lp=0.7` | 0.9247 | 0.6775 | 0.7526 | 2.74% |
+| Constant caption (best train caption on val) | 0 | — | 0.8987 | 0.6056 | 0.7134 | 0.02% |
+| Nearest train neighbour (same frozen features) | 0 | — | 0.8831 | 0.4413 | 0.6056 | 38.47% |
+| Zero-Shot BLIP (`Salesforce/blip-image-captioning-base`) | External | `k=3` | 0.4315 | 0.0749 | 0.3295 | 25.11% |
+
+Over seeds 42, 43 and 44 the test BLEU-4 is 0.6784 ± 0.0056 for the wide Transformer and 0.6728 ± 0.0053 for the LSTM, and the LSTM is ahead on val, so the two decoders are tied. Both beat the one-sentence constant baseline by about 0.08 BLEU-4; greedy decoding (`k=1`, 0.5951 BLEU-4) does not.
 
 ## Setup
 
@@ -45,7 +57,8 @@ python -m venv .venv
 # CPU environment
 pip install -r requirements.txt
 
-# GPU environment (install matching CUDA PyTorch/torchvision first from pytorch.org)
+# GPU environment (install matching CUDA PyTorch/torchvision first from pytorch.org).
+# The reported GPU runs used torch 2.11.0+cu128; CI and the CPU pin use torch 2.14.1. Both run the same code.
 pip install torch==2.11.0 torchvision==0.26.0 --index-url https://download.pytorch.org/whl/cu128
 pip install -r requirements-gpu.txt
 ```
@@ -63,13 +76,14 @@ python -m src.resnet50.train --config configs/resnet50/inaturalist.yaml --train
 python -m src.resnet50.evaluate --checkpoint path/to/model.pt --device cpu
 
 # Task 3 captioning (requires spatial_{split}_224.pt caches in outputs/cache/; predict requires classifier/tiny.pt + .sha256)
+python -m src.models.backbone --checkpoint classifier/tiny.pt --splits train val test --output-dir outputs/cache  # or download the caches from Drive
 python -m src.cli train --task caption --config configs/caption_lstm_tuned.yaml --prepared-dir preparation --run-dir outputs/cap_lstm_tuned --device cuda
 python -m src.cli evaluate --task caption --checkpoint outputs/cap_lstm_tuned/best.pt --prepared-dir preparation --partition test --allow-official-test --beam-size 3 --device cuda
 python -m src.cli predict --task caption --checkpoint outputs/cap_lstm_tuned/best.pt --image path/to/bird.jpg --beam-size 3 --device cpu
 python -m src.evaluation.caption_benchmark --prepared-dir preparation --partition test --allow-official-test --batch-size 32 --num-beams 3 --device cuda --output-dir outputs/cap_lstm_tuned/blip_test
 
-# Task 2 colorization (cache export once, then train / evaluate / predict; needs classifier/tiny.pt)
-python -m src.models.backbone --checkpoint classifier/tiny.pt --splits train val test --output-dir outputs/cache
+# Task 2 colorization (needs classifier/tiny.pt; the first train run builds outputs/cache/color_{train,val}_224.pt
+# with a .sha256 sidecar and checks them against the manifest on every later run)
 python -m src.cli train --task colorization --config configs/colorization.yaml --prepared-dir preparation --run-dir outputs/color_run --device cuda
 python -m src.cli evaluate --task colorization --checkpoint outputs/color_run/best.pt --prepared-dir preparation --partition test --allow-official-test --output-dir outputs/color_eval --device cuda
 python -m src.cli predict --task colorization --checkpoint outputs/color_run/best.pt --image path/to/bird.jpg --output outputs/colorized.png --device cpu

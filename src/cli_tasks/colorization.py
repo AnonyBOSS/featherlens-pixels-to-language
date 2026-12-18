@@ -18,6 +18,7 @@ from src.cli_tasks import register_task
 from src.data.colorization import (
     CachedColorizationDataset,
     CubColorizationDataset,
+    colorization_cache_ids,
     export_colorization_cache,
     make_colorization_loaders,
     prepare_colorization_sample,
@@ -104,8 +105,11 @@ class ColorizationTaskHandler:
                 export_colorization_cache(
                     source, manifest, partition="val", image_size=image_size, output_path=val_cache
                 )
-            train_ds = CachedColorizationDataset(train_cache)
-            val_ds = CachedColorizationDataset(val_cache)
+            manifest = load_classification_manifest(prepared_dir)
+            train_ds = CachedColorizationDataset(
+                train_cache, expected_image_ids=colorization_cache_ids(manifest, "train"), image_size=image_size)
+            val_ds = CachedColorizationDataset(
+                val_cache, expected_image_ids=colorization_cache_ids(manifest, "val"), image_size=image_size)
         else:
             manifest = load_classification_manifest(prepared_dir)
             source = load_cub_split("train")

@@ -142,6 +142,7 @@ The grid vs. random search study tuned LDA shrinkage in `[0.03, 0.95]` (`8` tria
 
 - **Exact M2 measurements (epoch `283` `RAW`):** validation `64.0833%` (`769/1,200`) Top-1 / `63.6635%` Macro-F1 / `1.7392` loss (`+13.42 pp` over M1 `50.6667%`); official test `62.9617%` (`3,648/5,794`) Top-1 / `63.5095%` Macro-P / `63.1721%` Macro-R / `62.8232%` Macro-F1 / `1.7409` loss (`+15.81 pp` Top-1 and `+15.94 pp` Macro-F1 over M1 `47.1522%` / `46.8816%`).
 - **M2 Regularized Recipe (`configs/cls.yaml`):** `300` epochs, SGD + Nesterov (`lr=0.05`, `momentum=0.9`, `weight_decay=0.0005` decoupled from BatchNorm and bias parameters), `label_smoothing=0.1`, `10`-epoch linear warmup + cosine decay (`min_lr_ratio=0.0002`), `HybridBirdTrainTransform` (`RandomResizedCrop`/affine/flip/color jitter/random erasing), Mixup (`alpha=0.4`) + CutMix (`alpha=1.0`) at `p=0.8`, EMA (`decay=0.995`) tracked alongside raw weights, and a `20`-epoch clean cooldown (`strong=False`, Mixup/CutMix disabled).
+- **How the recipe was chosen:** the `tuning:` grid in `configs/cls.yaml` (Adam/SGD/Adagrad at `lr` 0.001/0.0003, 2 epochs per trial) is the Milestone 1 grid-vs-random study; it does not contain this recipe. The M2 recipe was set by hand from standard small-data CNN practice and checked on validation only. The best epoch was picked on validation over both the raw and the EMA weights of every epoch (600 candidates), which is mildly optimistic for the validation number; the single official test run (62.96%) is the unbiased figure.
 - **Verified artifact:** `model.pt` SHA-256 `f8216c2e4ad5e3b55c4c32076ac528648af6f8fdf1ef49685afa408f3ec87edd`.
 
 ---
@@ -150,22 +151,38 @@ The grid vs. random search study tuned LDA shrinkage in `[0.03, 0.95]` (`8` tria
 
 The Task 2 model (`ConvNeXtColorizer`) pairs the frozen `tiny.pt` ConvNeXt-Tiny backbone (`encoder[1,3,5,7]` multi-scale maps `s1`–`s4` at 224×224) with a full-resolution `L` skip stem and a 5-stage bilinear + GroupNorm/GELU U-Net decoder predicting scaled CIE `Lab` chrominance `(a*, b*) / 128` in `(-1, 1)`. It has `36,763,266` parameters, of which `8,944,674` are trained (the encoder stays frozen).
 
-The frozen L1 checkpoint from epoch 15 was selected on validation (`1,200` images) and scored once on the official test split (`5,794` images). Scores cover the photo area only, excluding the white padding added by `fit` geometry:
+**Ablations (picked on validation, `1,200` images).** The plan's two Task 2 ablations, loss type and encoder freezing, were all trained with the same recipe and scored with the same code. The frozen L1 run is best on every metric, so it is the selected checkpoint:
 
-| Model | Params (trainable) | Content PSNR ↑ | Content MAE (0–255) ↓ | Content SSIM ↑ | Content Lab L1 ↓ |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `ConvNeXtColorizer` (frozen `tiny.pt`, L1, epoch 15) | 36,763,266 (8,944,674) | 24.54 dB | 11.55 | 0.9341 | 0.0668 |
-| `Zero-Chroma (ab=0)` baseline | 0 | 22.80 dB | 14.94 | 0.9256 | 0.0884 |
+| Run | Loss | Encoder | Best epoch | Content PSNR ↑ | Content SSIM ↑ | Content MAE ↓ | Lab L1 ↓ | Full PSNR ↑ | Full MAE ↓ |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `color_l1_frozen` (selected) | L1 | frozen | 15 | **24.66** | **0.9351** | **11.45** | **0.0660** | **25.91** | **8.76** |
+| `color_l1_partial` | L1 | `encoder[6,7]` fine-tuned | 23 | 24.61 | 0.9346 | 11.62 | 0.0668 | 25.88 | 8.81 |
+| `color_mse_frozen` | MSE | frozen | 17 | 24.52 | 0.9329 | 11.62 | 0.0669 | 25.73 | 9.10 |
+
+L1 beats MSE (+0.14 dB content PSNR, 0.0025 lower full-canvas Lab L1): MSE pulls uncertain feathers toward the average colour, which is the expected sepia effect. Fine-tuning the last two encoder stages does not help (−0.05 dB) and would stop `tiny.pt` from being shared with Task 3, so the encoder stays frozen.
+
+**Official test (`5,794` images), scored once after selection.** "Content" covers the photo area only; "full" is the whole padded 224×224 canvas, whose white padding is easy and lifts every score:
+
+| Model | Params (trainable) | Content PSNR ↑ | Content SSIM ↑ | Content MAE (0–255) ↓ | Content Lab L1 ↓ | Full PSNR ↑ | Full MAE ↓ | Full Lab L1 ↓ |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `ConvNeXtColorizer` (frozen `tiny.pt`, L1, epoch 15) | 36,763,266 (8,944,674) | **24.54 dB** | **0.9341** | **11.55** | **0.0668** | **25.86 dB** | **8.70** | **0.0506** |
+| `Zero-Chroma (ab=0)` baseline | 0 | 22.80 dB | 0.9256 | 14.94 | 0.0884 | 24.14 dB | 11.05 | 0.0654 |
+| Zhang et al. ECCV16 (released weights) | 32,236,011 | 21.72 dB | 0.9145 | 15.40 | 0.0886 | 23.03 dB | 11.61 | 0.0674 |
+| Zhang et al. SIGGRAPH17 (released weights, no user hints) | 34,187,027 | 23.87 dB | 0.9288 | 12.20 | 0.0695 | 25.21 dB | 9.09 | 0.0519 |
+
+Validation shows the same order (content PSNR: ours 24.66, SIGGRAPH17 23.88, zero-chroma 22.94, ECCV16 21.69 dB).
 
 **Why these metrics.** PSNR and MAE measure per-pixel color error in RGB (higher PSNR and lower MAE are better), SSIM measures whether local structure and contrast survive the round trip through `Lab`, and Lab L1 is the error on the two chroma channels the model actually predicts.
 
-**Benchmark.** The zero-chroma baseline returns the grayscale input unchanged (`ab = 0`), so it already gets lightness exactly right; the gap between it and the model is the color the model adds. It is scored with exactly the same rows, padding mask and metric code as the trained checkpoint. On the official test split the colorizer beats it on every metric (+1.74 dB PSNR, 3.39 lower MAE, +0.0085 SSIM, 0.0216 lower Lab L1). Reproduce the baseline row with:
+**Benchmark.** The zero-chroma baseline returns the grayscale input unchanged (`ab = 0`), so it already gets lightness exactly right; the gap between it and the model is the color the model adds. The published colorizers of Zhang et al. (`src/evaluation/published_colorizers.py`) are re-implemented layer for layer and load the authors' released weights with a strict state-dict check (ECCV16 `colorization_release_v2-9b330a0b.pth`, SIGGRAPH17 `siggraph17-df00044c.pth`). As in the authors' demo, `L` is resized to 256×256, colorized in float32, and the predicted `ab` is resized back and paired with the original `L`; rows, padding mask and metric code are exactly the ones used for our checkpoint. ECCV16 lands below the grayscale floor on PSNR: it was trained with a classification loss to produce vivid colours, and a vivid wrong colour costs more pixel error than no colour. SIGGRAPH17, run without user hints, is the strongest outside reference (+1.07 dB over zero-chroma on test). Our model, trained on CUB itself with about a quarter of its trainable parameters (8.9M vs 34.2M; SIGGRAPH17 was trained on ImageNet), beats it on every metric: +0.67 dB content PSNR, +0.0053 SSIM, 0.65 lower MAE, 0.0027 lower Lab L1, and +0.65 dB on the full canvas. Reproduce the benchmark rows with:
 
 ```powershell
-python -m src.evaluation.colorization_metrics --baseline zero-chroma --prepared-dir preparation --split test --allow-official-test --device cpu --output-dir outputs/color_bench --no-save-images
+python -m src.evaluation.colorization_metrics --baseline zero-chroma --prepared-dir preparation --split test --allow-official-test --device cuda --output-dir outputs/bench_zero --no-save-images
+python -m src.evaluation.colorization_metrics --baseline eccv16 --prepared-dir preparation --split test --allow-official-test --device cuda --output-dir outputs/bench_eccv16 --no-save-images
+python -m src.evaluation.colorization_metrics --baseline siggraph17 --prepared-dir preparation --split test --allow-official-test --device cuda --output-dir outputs/bench_siggraph17 --no-save-images
 ```
 
-Published colorizers such as Zhang et al. ECCV16 / SIGGRAPH17 (`richzhang/colorization`) are not wired in: comparing against them fairly needs their weights run on this same split and metric code, which this repository does not ship.
+All rows above come from `notebooks/kaggle_colorization_benchmark.ipynb` (one T4 run, ~22 minutes).
 
 ---
 
@@ -175,13 +192,14 @@ Published colorizers such as Zhang et al. ECCV16 / SIGGRAPH17 (`richzhang/colori
 
 - **Frozen visual encoder:** ConvNeXt-Tiny (`classifier/tiny.pt`, SHA-256 `98731eaf05477d5b928bb78d8e8e627c5b7c094e6c60ecde8c2c7351cc00409d`) using deterministic 224×224 white-padded `fit` geometry and ImageNet normalization (`encoder[7]` tokens `[B, 49, 768]`, exported as FP16 caches; decoders apply `LayerNorm(768)` before projection).
 - **Train-only vocabulary:** `1,976` tokens (`SPECIAL_TOKENS = (<pad>, <bos>, <eos>, <unk>)`, `min_freq = 2`, `TOKENIZER_VERSION = 1`, `max_len = 36`), built strictly on the `4,794` training split (`47,940` captions).
-- **Shared training & decoding (`configs/caption_*.yaml`):** AdamW (`batch_size = 128`, `warmup_epochs = 1.0`, `grad_clip = 1.0`, CUDA FP16 AMP, `seed = 42`), `beam_size = 3`, `length_penalty = 0.7`, `no_repeat_ngram = 3`.
+- **Shared training & decoding (`configs/caption_*.yaml`):** AdamW (`batch_size = 128`, `warmup_epochs = 1.0`, `grad_clip = 1.0`, CUDA FP16 AMP, `seed = 42`), `beam_size = 3`, `length_penalty = 0.7`, `no_repeat_ngram = 3`. The delivered checkpoints below were scored with these settings; the review re-run ([below](#review-re-run-kaggle-t4-dec-18)) swept `k` and `lp` on val and picked `k = 3, lp = 0.0` for both decoders.
 
 ### Decoders and validation convergence
 
 | Model | Config | Trainable params | Key architecture & regularization | Epochs (best / completed) | Best val loss | Stop reason |
 | --- | --- | ---: | --- | ---: | ---: | --- |
-| **Transformer** (`CaptionTransformerDecoder`) | `configs/caption_transformer.yaml` | `3,883,448` | 3 layers, 8 heads, `d_model=256`, `ffn=1024`, `dropout=0.25`, `max_grid=14`, tied embeddings, `lr=0.0003`, `wd=0.01`, `ls=0.10`, `patience=5` | `25 / 30` | `1.8252` | `early_stopping` |
+| **Transformer, base** (`CaptionTransformerDecoder`, delivered) | `configs/caption_transformer.yaml` | `3,883,448` | 3 layers, 8 heads, `d_model=256`, `ffn=1024`, `dropout=0.25`, `max_grid=14`, tied embeddings, `lr=0.0003`, `wd=0.01`, `ls=0.10`, `patience=5` | `25 / 30` | `1.8252` | `early_stopping` |
+| **Transformer, wide** (picked in the review re-run) | `configs/caption_transformer_wide.yaml` | `8,182,712` | 3 layers, 8 heads, `d_model=384`, `ffn=1536`, `dropout=0.30`, tied embeddings, `lr=0.0003`, `wd=0.02`, `ls=0.05`, `patience=5` | `18 / 23` | `1.7993` | `early_stopping` |
 | **Wide LSTM (Regularized)** (`CaptionLSTMDecoder`) | `configs/caption_lstm_tuned.yaml` | `4,914,104` | `cell_type="lstm"`, `d_model=384`, `hidden_size=512`, `attention_dim=384`, `dropout=0.50`, tied embeddings, `lr=0.0002`, `wd=0.05`, `ls=0.05`, `patience=6` | `19 / 25` | `1.9317` | `early_stopping` |
 | **Zero-Shot BLIP** | `Salesforce/blip-image-captioning-base` | External | Zero-shot pretrained ViT + text decoder (`num_beams=3`, `max_new_tokens=36`) | — | — | — |
 
@@ -189,7 +207,7 @@ Published colorizers such as Zhang et al. ECCV16 / SIGGRAPH17 (`richzhang/colori
 
 | Split | Images | Model | BLEU-1 | BLEU-2 | BLEU-3 | BLEU-4 | ROUGE-L | BP | Avg len | Unique % | Vocab used |
 | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Validation | 1,200 | Transformer (`k=3`) | 0.9247 | 0.8393 | 0.7531 | 0.6737 | 0.7523 | 1.0000 | 12.03 | — | — |
+| Validation | 1,200 | Transformer (`k=3`) | 0.9247 | 0.8393 | 0.7531 | 0.6737 | 0.7523 | 1.0000 | 12.03 | 8.25% | 45 |
 | Validation | 1,200 | Wide LSTM (Reg, `k=3`) | 0.9261 | 0.8494 | 0.7687 | 0.6919 | 0.7615 | 1.0000 | 12.04 | 10.17% | 49 |
 | Official test | 5,794 | Transformer (`k=3`) | 0.9247 | 0.8402 | 0.7560 | 0.6775 | 0.7526 | 1.0000 | 12.02 | 2.74% | 52 |
 | Official test | 5,794 | Wide LSTM (Reg, `k=3`) | 0.9207 | 0.8400 | 0.7581 | 0.6801 | 0.7539 | 1.0000 | 12.03 | 3.31% | 60 |
@@ -199,12 +217,90 @@ Published colorizers such as Zhang et al. ECCV16 / SIGGRAPH17 (`richzhang/colori
 
 | Split | Images | Model | BLEU-1 | BLEU-4 | ROUGE-L | Avg len | Unique % |
 | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| Validation | 1,200 | Transformer (`k=1`) | 0.8978 | 0.5430 | 0.6412 | 13.27 | — |
+| Validation | 1,200 | Transformer (`k=1`) | 0.8978 | 0.5430 | 0.6412 | 13.27 | 41.17% |
 | Validation | 1,200 | Wide LSTM (Reg, `k=1`) | 0.9170 | 0.5902 | 0.6786 | 12.90 | 37.00% |
 | Official test | 5,794 | Transformer (`k=1`) | 0.9047 | 0.5438 | 0.6398 | 13.31 | 25.13% |
 | Official test | 5,794 | Wide LSTM (Reg, `k=1`) | 0.9200 | 0.5913 | 0.6764 | 12.85 | 21.16% |
 
 - **Integrity & metric cross-check:** All `5,794` official test predictions align in identical `source_row` order across Transformer, Wide LSTM, and BLIP with **`0` `<unk>` tokens** emitted by any model. Cross-checking our pure-Python `evaluate_captions` (`BLEU-1..4`) against `nltk.translate.bleu_score.corpus_bleu` yields **`0.0` discrepancy** on both learned decoders.
+
+### Review re-run (Kaggle T4, Dec 18)
+
+`notebooks/kaggle_transformer_caption.ipynb` and `notebooks/kaggle_caption_extras.ipynb` re-ran Task 3 end to end on one T4 GPU (about 2 h 35 min in total) to answer the M2 review. Everything was picked on val and then scored once on the official test split. Unique % and Vocab used come from `evaluate_captions` (review F8).
+
+**Old numbers re-measured (F2, F9).** Re-scoring the delivered Drive checkpoints with the fixed beam search gives the same BLEU and ROUGE-L as the saved Drive metrics at `k = 3, lp = 0.7` (for example Transformer test BLEU-4 0.6775, LSTM test 0.6801), so the old tables above stand. The only difference is greedy LSTM test Unique % (21.19% re-run vs 21.16% saved, BLEU-4 0.5912 vs 0.5913): about two captions out of 5,794, which fits FP16 decoding on a different GPU. Greedy decoding does not use the beam code at all.
+
+**Transformer sweep (F5).** Seed 42, picked by unsmoothed val loss, the same budget the LSTM ablation had:
+
+| Config | Params | Best val loss | Best / run epochs | Stop |
+| --- | ---: | ---: | ---: | --- |
+| `caption_transformer.yaml` | 3,883,448 | 1.8249 (re-run; delivered: 1.8252) | 25 / 30 | early stopping |
+| **`caption_transformer_wide.yaml`** (picked) | 8,182,712 | **1.7993** | 18 / 23 | early stopping |
+| `caption_transformer_wide_reg.yaml` | 8,182,712 | 1.8476 | 29 / 30 | completed |
+| `caption_transformer_wide_reg_ls000.yaml` | 8,182,712 | 1.8512 | 29 / 30 | completed |
+
+**Decoding sweep on val (F12).** `k ∈ {1, 3, 5}` × `lp ∈ {0.0, 0.7, 1.0, 1.3}`, picked by val BLEU-4. Best length penalty for each beam width:
+
+| Model | `k=1` | `k=3` | `k=5` | Picked |
+| --- | ---: | ---: | ---: | --- |
+| Wide Transformer (seed 42) | 0.6029 | **0.6942** | 0.6936 | `k=3, lp=0.0` |
+| Wide LSTM (reg, retrained seed 42) | 0.6007 | **0.6971** | 0.6937 | `k=3, lp=0.0` |
+
+Length penalty barely matters (at `k = 3` the Transformer goes from 0.6942 at `lp = 0.0` to 0.6892 at `lp = 1.3`); beam width matters a lot.
+
+**Official test, picked settings (`k = 3, lp = 0.0`), with the trivial baselines (F1):**
+
+| Model | Params | BLEU-1 | BLEU-2 | BLEU-3 | BLEU-4 | ROUGE-L | Avg len | Unique % | Vocab used |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Wide Transformer, seed 42 | 8,182,712 | 0.9219 | 0.8421 | 0.7620 | **0.6862** | **0.7571** | 12.00 | 3.00% | 51 |
+| Wide LSTM (reg), seed 42 | 4,914,104 | 0.9205 | 0.8403 | 0.7586 | 0.6803 | 0.7527 | 12.00 | 3.76% | 58 |
+| Wide Transformer, greedy (`k=1`) | 8,182,712 | 0.9006 | 0.7956 | 0.6922 | 0.5951 | 0.6812 | 12.82 | 16.79% | 90 |
+| Constant: best train caption on val | 0 | 0.8987 | — | — | 0.6056 | 0.7134 | 12.00 | 0.02% | 11 |
+| Constant: most frequent train caption | 0 | 0.8743 | — | — | 0.5756 | 0.7028 | 12.00 | 0.02% | 11 |
+| Nearest train neighbour (frozen features) | 0 | 0.8831 | — | — | 0.4413 | 0.6056 | — | 38.47% | 404 |
+| Zero-shot BLIP | External | 0.4315 | 0.2542 | 0.1488 | 0.0749 | 0.3295 | 8.10 | 25.11% | 324 |
+
+The constant baselines write one sentence for every image ("this bird has wings that are black and has a white belly" is the best one on val). Both decoders beat it by about 0.08 BLEU-4 and 0.04 ROUGE-L, so they do use the image, but greedy decoding does **not** beat it. On CUB, BLEU and ROUGE-L reward the common template, which is also why beam search collapses onto a few sentences:
+
+| Test predictions | Unique % | Vocab used | Top-1 caption share | Top-10 share |
+| --- | ---: | ---: | ---: | ---: |
+| Wide LSTM, `k=3, lp=0.0` | 3.76% | 58 | 19.6% | 67.8% |
+| Wide LSTM, `k=1` | 23.06% | 86 | 12.8% | 35.6% |
+| Nearest neighbour | 38.47% | 404 | 2.2% | 7.7% |
+| Human captions (one per image) | 99.17% | — | — | — |
+
+(The Transformer rows of this report were lost to a file-name clash in the analysis tool, fixed in `caption_analysis.py`; its Unique % is in the test table above.)
+
+**Seeds and significance (F5).** Seeds 42, 43 and 44 at `k = 3, lp = 0.0`, mean ± population standard deviation:
+
+| Model | Val BLEU-4 | Test BLEU-4 | Test ROUGE-L |
+| --- | ---: | ---: | ---: |
+| Wide Transformer | 0.6866 ± 0.0056 | 0.6784 ± 0.0056 | 0.7526 ± 0.0032 |
+| Wide LSTM (reg) | 0.6901 ± 0.0062 | 0.6728 ± 0.0053 | 0.7491 ± 0.0026 |
+
+A paired bootstrap over test images (1,000 resamples, seed-42 checkpoints) gives Transformer − LSTM = +0.0059 BLEU-4 (95% CI +0.0017 to +0.0101) and +0.0044 ROUGE-L (+0.0017 to +0.0073). That gap is real for those two checkpoints but is about one seed standard deviation, and on val the LSTM is ahead. **The two decoders are tied.** Seed 42 is the best Transformer seed, so its 0.6862 overstates the typical run; report the mean.
+
+**Vocabulary `min_freq`** (extras notebook, wide Transformer, seed 42, val, `k=3, lp=0.7`): 1 → 0.6931, 2 → 0.6921, 3 → 0.6804, 5 → 0.6973 BLEU-4 (vocab 3,641 / 1,976 / 1,482 / 1,137). There is no monotonic trend and each point is a single seed (seed spread alone is 0.0056), so `min_freq = 2` stays.
+
+**Colour hallucination** (`python -m src.evaluation.caption_analysis colours`): a colour word in a caption that none of the 10 references for that image uses.
+
+| Test predictions | Hallucinated % of colour mentions | Images with one % | Recall of colours ≥3 references agree on |
+| --- | ---: | ---: | ---: |
+| Wide Transformer, `k=3` | 2.00% | 3.73% | 54.27% |
+| Wide Transformer, `k=1` | 2.02% | 3.71% | 53.98% |
+| Delivered Transformer, `k=3` | 1.82% | 3.38% | 54.71% |
+| Delivered LSTM, `k=3` | 2.07% | 3.87% | 54.45% |
+| Zero-shot BLIP | 5.56% | 1.78% | 9.61% |
+
+Our decoders rarely name a wrong colour, but they name only about half of the colours the annotators agree on, which matches the template collapse above. BLIP hardly mentions colour at all.
+
+Reproduce one row of the test table (the evaluate CLI uses the checkpoint's saved decoding settings, so pass the picked ones through the sweep command):
+
+```powershell
+# Uses the extracted Kaggle archive path; local training via configs/caption_transformer_wide.yaml writes outputs/cap_transf_wide/best.pt
+python -m src.evaluation.caption_analysis sweep --checkpoint outputs/caption_transformer_wide/best.pt --partition test --allow-official-test --prepared-dir preparation --beam-sizes 3 --length-penalties 0.0 --output-dir outputs/test_transformer
+python -m src.evaluation.caption_analysis baselines --partitions val test --allow-official-test --prepared-dir preparation
+```
 
 ### Task 3 CLI commands and Google Drive artifacts
 
@@ -227,6 +323,8 @@ Note on older LSTM checkpoints (`run_config: None` prior to PR #26): `python -m 
 | --- | --- | --- |
 | `selected_caption_lstm_224.zip` | Archived Wide LSTM (Reg) + BLIP test + plots | `ae006077eca0420c0a81f3a89f36deb40acd26ea651b62e1fc2a912431a90aca` |
 | `selected_caption_transformer_224.zip` | Archived Transformer checkpoint + val/test evals | `d378af19fae98e3d09945ee2504af2c4c691f267cc82ff0d6f61f2406df67bd5` |
+| `caption_transformer_wide/best.pt` | Wide Transformer, review re-run, seed 42 (ep 18); in the Kaggle results zip `featherlens_caption_results.zip`, not yet on Drive | `48cf995d688f2e92c4ecdd1be679552102efe733d35762a6f4f26a4628849898` |
+| `caption_lstm_tuned/best.pt` | Wide LSTM (Reg) retrained in the review re-run, seed 42; same zip | `9552d902a9e4ab752f248c1d5c6dd2d309607c91c5ff69980bc4ec178a8930ff` |
 | `lstm/best.pt` | Wide LSTM (Reg) selected checkpoint (ep 19) | `9ba0870a1274666956025ebf8301dfb26faa7c1576beb3e8451569915961115d` |
 | `transformer/best.pt` | Transformer selected checkpoint (ep 25) | `8eabeec73f801c1fc0edda77b7dee29a077b785d4ff1d3d63d415316a9f5d863` |
 | `vocab.json` | Shared 1,976-token train-only vocabulary | `b1b29e739dd97ec20053cc4a081dbf3d465677c43cfd60a339c2f1027f30bf84` |

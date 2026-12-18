@@ -328,7 +328,7 @@ def test_zero_chroma_baseline_scores_gray_input(data, tmp_path, capsys, monkeypa
     psnr = report["metrics"]["content_psnr"]["mean"]
     assert math.isfinite(psnr) and psnr < 40  # saturated blue targets are far from gray
     with pytest.raises(ValueError, match="unknown baseline"):
-        cm.run_colorization_baseline("eccv16", source=source, manifest_rows=rows)
+        cm.run_colorization_baseline("eccv17", source=source, manifest_rows=rows)
 
     monkeypatch.setattr(cm, "load_cub_split", lambda name: source)
     monkeypatch.setattr(cm, "load_classification_manifest", lambda path: rows)
@@ -338,6 +338,62 @@ def test_zero_chroma_baseline_scores_gray_input(data, tmp_path, capsys, monkeypa
     printed = json.loads(capsys.readouterr().out)
     saved = json.loads((out / "colorization_val_zero-chroma_metrics.json").read_text())
     assert printed["metrics"] == saved["metrics"]
+
+
+@pytest.mark.parametrize("name", ["eccv16", "siggraph17"])
+def test_published_colorizers_run_through_the_same_protocol(name, data, monkeypatch):
+    from src.evaluation.published_colorizers import PublishedColorizer
+
+    source, rows = data()
+    torch.manual_seed(0)
+    model = PublishedColorizer(name, pretrained=False)
+    monkeypatch.setitem(cm.BASELINES, name, lambda: model)
+    report = cm.run_colorization_baseline(name, source=source, manifest_rows=rows,
+                                          batch_size=2, device="cpu", save_images=False)
+    assert report["baseline"] == name and report["num_samples"] == 3
+    assert math.isfinite(report["metrics"]["content_psnr"]["mean"])
+    assert "full_psnr" in report["metrics"]
+
+
+def test_published_colorizer_architectures_match_the_release_layout():
+    from src.evaluation.published_colorizers import ECCV16Generator, PublishedColorizer, SIGGRAPH17Generator
+
+    # Parameter counts of the authors' released checkpoints (strict state_dict load checked offline).
+    assert sum(p.numel() for p in ECCV16Generator().parameters()) == 32_236_011
+    assert sum(p.numel() for p in SIGGRAPH17Generator().parameters()) == 34_187_027
+    eccv = PublishedColorizer("eccv16", pretrained=False)
+    ab = eccv(None, torch.rand(2, 1, 224, 224))
+    assert ab.shape == (2, 2, 224, 224) and float(ab.abs().max()) < 1.0
+    with pytest.raises(ValueError, match="unknown published colorizer"):
+        PublishedColorizer("pix2pix", pretrained=False)
+
+
+def test_published_colorizers_ignore_autocast():
+    # The released ECCV16 weights reach ~1.9e5 in model7, past float16's 65504, so the
+    # evaluator's autocast masked-loss pass overflowed to inf on CUDA. The wrapper must
+    # keep the generator in float32 whatever autocast context it is called from.
+    from src.evaluation.published_colorizers import PublishedColorizer
+
+    model = PublishedColorizer("eccv16", pretrained=False).eval()
+    seen = []
+    model.generator.model1.register_forward_hook(lambda mod, inputs, out: seen.append(out.dtype))
+    with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16):
+        ab = model(None, torch.rand(1, 1, 64, 64))
+    assert seen == [torch.float32] and ab.dtype == torch.float32
+
+
+def test_siggraph17_automatic_mode_feeds_zero_hints_and_mask():
+    # The released SIGGRAPH17 demo runs with ab hints = 0 and mask = 0; a -0.5 mask made it
+    # score ~5 dB PSNR below the zero-chroma baseline on CUB.
+    from src.evaluation.published_colorizers import PublishedColorizer
+
+    model = PublishedColorizer("siggraph17", pretrained=False).eval()
+    seen = []
+    model.generator.model1[0].register_forward_hook(lambda mod, inputs, out: seen.append(inputs[0]))
+    with torch.no_grad():
+        model(None, torch.rand(1, 1, 32, 32))
+    x = seen[0]
+    assert x.shape[1] == 4 and torch.equal(x[:, 1:], torch.zeros_like(x[:, 1:]))
 
 
 def test_cli_requires_checkpoint_or_baseline(capsys):

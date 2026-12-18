@@ -668,6 +668,23 @@ def test_length_penalty_trades_probability_for_length():
     assert beam_search(decoder, one_image(), beam_size=2, length_penalty=2.0).tolist() == [[BOS_ID, 4, 6, 7, EOS_ID]]
 
 
+def test_finished_beams_do_not_hold_live_slots():
+    # k=2. After step 1 the short caption <bos> 4 <eos> (0.40) has finished. The old
+    # search kept it in the beam, so only 5 6 (0.306) stayed live and 5 7 (0.294) was
+    # pruned. With a separate finished pool both stay live, and with
+    # length_penalty=1 5 7 <eos> (log 0.291 / 3) beats 4 <eos> (log 0.40 / 2).
+    decoder = MarkovDecoder({
+        BOS_ID: {4: 0.40, 5: 0.60},
+        4: {EOS_ID: 0.99},
+        5: {6: 0.51, 7: 0.49},
+        6: {6: 0.01},  # a dead end: every next token is unlikely
+        7: {EOS_ID: 0.99},
+    })
+    assert beam_search(decoder, one_image(), beam_size=2, length_penalty=1.0).tolist() == [[BOS_ID, 5, 7, EOS_ID]]
+    # Without a length penalty the short caption is still the most likely one.
+    assert beam_search(decoder, one_image(), beam_size=2, length_penalty=0.0).tolist() == [[BOS_ID, 4, EOS_ID]]
+
+
 def test_no_repeat_ngram_blocks_loops():
     # The model wants to loop 4 5 4 5 ... forever.
     decoder = MarkovDecoder({BOS_ID: {4: 0.9}, 4: {5: 0.9}, 5: {4: 0.9}})
@@ -1419,6 +1436,28 @@ def test_cli_trains_a_caption_model_from_the_yaml(caption_env, capsys):
     run_config = payload["run_config"]
     assert run_config["cache_dir"] == str(caption_env.cache_dir) and run_config["beam_size"] == 3
     assert run_config["training"] == payload["training_config"]
+
+
+def test_caption_analysis_sweep_and_baselines_run_on_a_trained_checkpoint(caption_env, capsys, monkeypatch):
+    from src.evaluation import caption_analysis
+
+    monkeypatch.setattr(caption_analysis, "load_split_captions", caption_cli.load_split_captions)
+    train_cli(caption_env, capsys)
+    out_dir = caption_env.tmp / "analysis"
+    assert caption_analysis.main(["sweep", "--checkpoint", str(caption_env.run / "best.pt"), "--partition", "val",
+                                  "--beam-sizes", "1", "2", "--length-penalties", "0.0", "1.0",
+                                  "--device", "cpu", "--output-dir", str(out_dir)]) == 0
+    sweep = json.loads((out_dir / "sweep_val.json").read_text(encoding="utf-8"))
+    assert [(row["beam_size"], row["length_penalty"]) for row in sweep["rows"]] == [(1, 0.0), (1, 1.0), (2, 0.0), (2, 1.0)]
+    assert all("unique_caption_pct" in row for row in sweep["rows"])
+    assert len(read_jsonl(out_dir / "sweep_val_beam2_lp1_predictions.jsonl")) == 3
+
+    assert caption_analysis.main(["baselines", "--config", str(caption_env.config), "--partitions", "val", "test",
+                                  "--allow-official-test", "--output-dir", str(out_dir)]) == 0
+    baselines = json.loads((out_dir / "baselines_metrics.json").read_text(encoding="utf-8"))
+    assert set(baselines["results"]) == {"val", "test"}
+    assert set(baselines["results"]["test"]) == {"constant_most_frequent", "constant_best_on_val", "nearest_neighbour"}
+    assert len(read_jsonl(out_dir / "nn_test_predictions.jsonl")) == 2
 
 
 def test_cli_training_is_reproducible_and_resumes_instead_of_overwriting(caption_env, capsys):

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import hashlib
 from pathlib import Path
 import random
 from typing import Any
@@ -259,14 +260,52 @@ def make_colorization_loaders(
     return loaders
 
 
-class CachedColorizationDataset(Dataset):
-    """Fast RAM-cached dataset holding pre-padded uint8 RGB images and boolean masks."""
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
-    def __init__(self, cache_path: str | Path) -> None:
-        payload = torch.load(Path(cache_path), map_location="cpu", weights_only=True)
+
+def colorization_cache_ids(manifest: Sequence[Mapping[str, Any]], partition: str) -> list[str]:
+    """Image IDs a ``color_{partition}`` cache must hold, in cache order."""
+    rows = sorted(
+        (r for r in manifest if r.get("partition") == partition and r.get("eligible") is True),
+        key=lambda r: r["source_row"],
+    )
+    return [r["image_id"] for r in rows]
+
+
+class CachedColorizationDataset(Dataset):
+    """Fast RAM-cached dataset holding pre-padded uint8 RGB images and boolean masks.
+
+    A stale or corrupt cache is never used silently: if a ``.sha256`` sidecar
+    exists (written by :func:`export_colorization_cache`) the file must match it,
+    and ``expected_image_ids`` / ``image_size``, when given, must match the cache.
+    """
+
+    def __init__(
+        self,
+        cache_path: str | Path,
+        *,
+        expected_image_ids: Sequence[str] | None = None,
+        image_size: int | None = None,
+    ) -> None:
+        path = Path(cache_path)
+        sidecar = path.with_name(path.name + ".sha256")
+        if sidecar.is_file():
+            expected = sidecar.read_text(encoding="ascii").split()[0]
+            if _file_sha256(path) != expected:
+                raise ValueError(f"{path} does not match {sidecar.name}; delete the cache to rebuild it")
+        payload = torch.load(path, map_location="cpu", weights_only=True)
         self.rgb_u8: torch.Tensor = payload["rgb_u8"]
         self.content_mask: torch.Tensor = payload["content_mask"]
         self.image_ids: list[str] = list(payload["image_ids"])
+        if expected_image_ids is not None and self.image_ids != list(expected_image_ids):
+            raise ValueError(f"{path} holds different images than the manifest; delete the cache to rebuild it")
+        if image_size is not None and tuple(self.rgb_u8.shape[-2:]) != (image_size, image_size):
+            raise ValueError(f"{path} was built for {tuple(self.rgb_u8.shape[-2:])}, not {image_size}px")
 
     def __len__(self) -> int:
         return len(self.image_ids)
@@ -325,6 +364,8 @@ def export_colorization_cache(
         {"rgb_u8": rgb_u8, "content_mask": masks, "image_ids": image_ids},
         destination,
     )
+    sidecar = destination.with_name(destination.name + ".sha256")
+    sidecar.write_text(f"{_file_sha256(destination)}  {destination.name}\n", encoding="ascii")
     return destination
 
 
