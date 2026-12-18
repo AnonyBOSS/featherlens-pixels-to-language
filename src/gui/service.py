@@ -14,6 +14,7 @@ import json
 import math
 from pathlib import Path
 import tempfile
+import threading
 from typing import Any
 
 import numpy as np
@@ -28,6 +29,20 @@ __all__ = ["GuiModelPaths", "FeatherLensService", "ModelUnavailable"]
 
 # The frozen encoder that produced the caption feature caches (see src/cli_tasks/caption.py).
 DEFAULT_ENCODER_SHA256 = "98731eaf05477d5b928bb78d8e8e627c5b7c094e6c60ecde8c2c7351cc00409d"
+CONFIG_DIR = Path("configs")
+
+
+def _check_status(path: Path | None, *, require_sidecar: bool = False) -> str:
+    if path is None:
+        return "not configured"
+    resolved = Path(path)
+    if not resolved.is_file():
+        return f"missing: {resolved}"
+    if require_sidecar:
+        sidecar = resolved.with_suffix(resolved.suffix + ".sha256")
+        if not sidecar.is_file():
+            return f"missing sidecar: {sidecar.name}"
+    return "ready"
 
 
 class ModelUnavailable(RuntimeError):
@@ -78,6 +93,7 @@ class FeatherLensService:
     def __init__(self, paths: GuiModelPaths) -> None:
         self.paths = paths
         self.device = torch.device(paths.device)
+        self._lock = threading.RLock()
         self._classifier = None
         self._scratch = None
         self._colorizer = None
@@ -88,17 +104,12 @@ class FeatherLensService:
     # ------------------------------------------------------------------ status
     def status(self) -> dict[str, str]:
         """Describe which tasks are ready, for the GUI header."""
-        checks = {
-            "Classification (ensemble)": self.paths.bundle,
-            "Classification (scratch CNN)": self.paths.scratch_checkpoint,
-            "Colorization": self.paths.color_checkpoint,
-            "Captioning decoder": self.paths.caption_checkpoint,
-            "Captioning encoder (tiny.pt)": self.paths.encoder_checkpoint,
-        }
         return {
-            name: ("ready" if path is not None and Path(path).is_file()
-                   else "not configured" if path is None else f"missing: {path}")
-            for name, path in checks.items()
+            "Classification (ensemble)": _check_status(self.paths.bundle, require_sidecar=True),
+            "Classification (scratch CNN)": _check_status(self.paths.scratch_checkpoint),
+            "Colorization": _check_status(self.paths.color_checkpoint),
+            "Captioning decoder": _check_status(self.paths.caption_checkpoint, require_sidecar=True),
+            "Captioning encoder (tiny.pt)": _check_status(self.paths.encoder_checkpoint, require_sidecar=True),
         }
 
     def classifier_choices(self) -> list[str]:
@@ -111,40 +122,43 @@ class FeatherLensService:
 
     # ---------------------------------------------------------- classification
     def _load_classifier(self):
-        if self._classifier is None:
-            from src.evaluation.inference import load_classifier
+        with self._lock:
+            if self._classifier is None:
+                from src.evaluation.inference import load_classifier
 
-            self._classifier = load_classifier(
-                _existing(self.paths.bundle, "classifier bundle"), device=str(self.device)
-            )
-        return self._classifier
+                self._classifier = load_classifier(
+                    _existing(self.paths.bundle, "classifier bundle"), device=str(self.device)
+                )
+            return self._classifier
 
     def class_names(self) -> list[str]:
-        if self._class_names is None:
-            if self.paths.bundle is not None and Path(self.paths.bundle).is_file():
-                self._class_names = list(self._load_classifier().class_names)
-            else:
-                prepared = json.loads(
-                    (Path(self.paths.prepared_dir) / "preparation.json").read_text(encoding="utf-8")
-                )
-                self._class_names = list(prepared["class_names"])
-        return self._class_names
+        with self._lock:
+            if self._class_names is None:
+                if self.paths.bundle is not None and Path(self.paths.bundle).is_file():
+                    self._class_names = list(self._load_classifier().class_names)
+                else:
+                    prepared = json.loads(
+                        (Path(self.paths.prepared_dir) / "preparation.json").read_text(encoding="utf-8")
+                    )
+                    self._class_names = list(prepared["class_names"])
+            return self._class_names
 
     def _load_scratch(self):
-        if self._scratch is None:
-            from src.models.scratch import ScratchConfig, create_scratch_model
+        with self._lock:
+            if self._scratch is None:
+                from src.models.scratch import ScratchConfig, create_scratch_model
 
-            path = _existing(self.paths.scratch_checkpoint, "scratch CNN checkpoint")
-            # Scratch checkpoints pickle a ScratchConfig, so they need weights_only=False.
-            # Only load checkpoints your team produced.
-            checkpoint = torch.load(path, map_location="cpu", weights_only=False)
-            config = checkpoint.get("model_config", ScratchConfig())
-            if isinstance(config, dict):
-                config = ScratchConfig(**config)
-            model = create_scratch_model(config)
-            model.load_state_dict(checkpoint["model_state_dict"])
-            self._scratch = model.to(self.device).eval()
-        return self._scratch
+                path = _existing(self.paths.scratch_checkpoint, "scratch CNN checkpoint")
+                # Scratch checkpoints pickle a ScratchConfig, so they need weights_only=False.
+                # Only load checkpoints your team produced.
+                checkpoint = torch.load(path, map_location="cpu", weights_only=False)
+                config = checkpoint.get("model_config", ScratchConfig())
+                if isinstance(config, dict):
+                    config = ScratchConfig(**config)
+                model = create_scratch_model(config)
+                model.load_state_dict(checkpoint["model_state_dict"])
+                self._scratch = model.to(self.device).eval()
+            return self._scratch
 
     def classify(self, image_path: str | Path, *, model: str = "ensemble", top_k: int = 5) -> dict[str, Any]:
         """Return the top-k species with probabilities for one image file."""
@@ -190,14 +204,15 @@ class FeatherLensService:
         else:
             raise ValueError(f"unknown classifier '{model}'")
 
-        with load_rgb({"path": str(image_path)}) as image:
-            tensor = transform(image).unsqueeze(0).to(self.device)
-            computed = compute_gradcam(network, tensor, target_class)
-            with tempfile.TemporaryDirectory() as folder:
-                overlay_path = render_gradcam(image, computed["heatmap"], image_size,
-                                              output_path=Path(folder) / "gradcam.png")
-                with Image.open(overlay_path) as overlay:
-                    result = overlay.convert("RGB").copy()
+        with self._lock:
+            with load_rgb({"path": str(image_path)}) as image:
+                tensor = transform(image).unsqueeze(0).to(self.device)
+                computed = compute_gradcam(network, tensor, target_class)
+                with tempfile.TemporaryDirectory() as folder:
+                    overlay_path = render_gradcam(image, computed["heatmap"], image_size,
+                                                  output_path=Path(folder) / "gradcam.png")
+                    with Image.open(overlay_path) as overlay:
+                        result = overlay.convert("RGB").copy()
         predicted = computed["predicted_class"]
         target = predicted if target_class is None else target_class
         info = {
@@ -209,14 +224,15 @@ class FeatherLensService:
 
     # ------------------------------------------------------------ colorization
     def _load_colorizer(self):
-        if self._colorizer is None:
-            from src.evaluation.colorization_metrics import load_colorization_checkpoint
+        with self._lock:
+            if self._colorizer is None:
+                from src.evaluation.colorization_metrics import load_colorization_checkpoint
 
-            model, _, _ = load_colorization_checkpoint(
-                _existing(self.paths.color_checkpoint, "colorization checkpoint"), device=self.device
-            )
-            self._colorizer = model.eval()
-        return self._colorizer
+                model, _, _ = load_colorization_checkpoint(
+                    _existing(self.paths.color_checkpoint, "colorization checkpoint"), device=self.device
+                )
+                self._colorizer = model.eval()
+            return self._colorizer
 
     def colorize(self, image_path: str | Path) -> dict[str, Any]:
         """Return the grayscale input, the colorized output and the original, cropped to the photo.
@@ -258,34 +274,53 @@ class FeatherLensService:
 
     # -------------------------------------------------------------- captioning
     def _load_caption(self):
-        if self._caption is None:
-            from src.training.caption_trainer import load_caption_checkpoint
+        with self._lock:
+            if self._caption is None:
+                from src.training.caption_trainer import load_caption_checkpoint, load_caption_run_config
 
-            decoder, vocabulary, payload = load_caption_checkpoint(
-                _existing(self.paths.caption_checkpoint, "caption checkpoint"), device=self.device
-            )
-            run_config = payload.get("run_config") or {}
-            self._caption = (decoder, vocabulary, payload, run_config)
-        return self._caption
+                decoder, vocabulary, payload = load_caption_checkpoint(
+                    _existing(self.paths.caption_checkpoint, "caption checkpoint"), device=self.device
+                )
+                run_config = payload.get("run_config")
+                if run_config is None:
+                    config_path = CONFIG_DIR / f"caption_{payload['decoder']['name']}.yaml"
+                    if config_path.is_file():
+                        run_config = {
+                            **load_caption_run_config(config_path).to_dict(),
+                            "max_len": decoder.config.max_len,
+                        }
+                    else:
+                        run_config = {}
+                self._caption = (decoder, vocabulary, payload, run_config)
+            return self._caption
 
     def _load_encoder(self):
-        if self._encoder is None:
-            from src.models.backbone import ConvNeXtBackbone
+        with self._lock:
+            if self._encoder is None:
+                from src.models.backbone import ConvNeXtBackbone
 
-            self._encoder = ConvNeXtBackbone(
-                _existing(self.paths.encoder_checkpoint, "frozen encoder tiny.pt"),
-                device=self.device, expected_sha256=self.paths.encoder_sha256,
-            ).eval()
-        return self._encoder
+                self._encoder = ConvNeXtBackbone(
+                    _existing(self.paths.encoder_checkpoint, "frozen encoder tiny.pt"),
+                    device=self.device, expected_sha256=self.paths.encoder_sha256,
+                ).eval()
+            return self._encoder
 
-    def caption(self, image_path: str | Path, *, beam_size: int | None = None) -> dict[str, Any]:
+    def caption(
+        self,
+        image_path: str | Path,
+        *,
+        beam_size: int | None = None,
+        length_penalty: float | None = None,
+    ) -> dict[str, Any]:
         """Caption one image with the frozen encoder and the trained decoder."""
         decoder, vocabulary, payload, run_config = self._load_caption()
         image_size = int(run_config.get("image_size", 224))
         decoding = {
             "beam_size": int(run_config.get("beam_size", 3) if beam_size is None else beam_size),
             "max_len": int(run_config.get("max_len", decoder.config.max_len)),
-            "length_penalty": float(run_config.get("length_penalty", 0.7)),
+            "length_penalty": float(
+                run_config.get("length_penalty", 0.7) if length_penalty is None else length_penalty
+            ),
             "no_repeat_ngram": int(run_config.get("no_repeat_ngram", 3)),
         }
         with load_rgb({"path": str(image_path)}) as image:

@@ -142,3 +142,115 @@ def test_app_builds_without_launching(artifacts):
 
     app = build_app(FeatherLensService(artifacts["paths"]))
     assert app is not None
+
+
+def test_status_reports_missing_sha256_sidecar(artifacts, tmp_path):
+    caption_no_sidecar = tmp_path / "caption_no_sha.pt"
+    caption_no_sidecar.write_bytes(artifacts["paths"].caption_checkpoint.read_bytes())
+    tiny_no_sidecar = tmp_path / "tiny_no_sha.pt"
+    tiny_no_sidecar.write_bytes(artifacts["paths"].encoder_checkpoint.read_bytes())
+    bundle_no_sidecar = tmp_path / "bundle_no_sha.json"
+    bundle_no_sidecar.write_text("{}", encoding="utf-8")
+
+    service = FeatherLensService(
+        GuiModelPaths(
+            bundle=bundle_no_sidecar,
+            scratch_checkpoint=None,
+            color_checkpoint=artifacts["paths"].color_checkpoint,
+            caption_checkpoint=caption_no_sidecar,
+            encoder_checkpoint=tiny_no_sidecar,
+        )
+    )
+    statuses = service.status()
+    assert statuses["Classification (ensemble)"] == "missing sidecar: bundle_no_sha.json.sha256"
+    assert statuses["Captioning decoder"] == "missing sidecar: caption_no_sha.pt.sha256"
+    assert statuses["Captioning encoder (tiny.pt)"] == "missing sidecar: tiny_no_sha.pt.sha256"
+    assert statuses["Colorization"] == "ready"
+
+
+def test_caption_length_penalty_override_and_run_config_none_fallback(artifacts, tmp_path, monkeypatch):
+    from src.gui import service as gui_service
+
+    service = FeatherLensService(artifacts["paths"])
+    default_res = service.caption(artifacts["color"], beam_size=2)
+    override_res = service.caption(artifacts["color"], beam_size=2, length_penalty=0.0)
+    assert default_res["decoding"]["length_penalty"] == 0.7
+    assert override_res["decoding"]["length_penalty"] == 0.0
+
+    # Strip run_config cleanly to simulate a pre-PR #26 checkpoint.
+    stripped = tmp_path / "legacy_caption.pt"
+    payload = torch.load(artifacts["paths"].caption_checkpoint, map_location="cpu", weights_only=True)
+    payload["run_config"] = None
+    torch.save(payload, stripped)
+    stripped.with_name(stripped.name + ".sha256").write_text(_sha(stripped) + "\n", encoding="ascii")
+
+    monkeypatch.setattr(gui_service, "CONFIG_DIR", Path("configs"))
+    legacy_paths = GuiModelPaths(
+        bundle=artifacts["paths"].bundle,
+        color_checkpoint=artifacts["paths"].color_checkpoint,
+        caption_checkpoint=stripped,
+        encoder_checkpoint=artifacts["paths"].encoder_checkpoint,
+        encoder_sha256=artifacts["paths"].encoder_sha256,
+        device="cpu",
+    )
+    legacy_service = FeatherLensService(legacy_paths)
+    legacy_res = legacy_service.caption(artifacts["color"])
+    assert legacy_res["decoding"]["beam_size"] == 3
+    assert legacy_res["decoding"]["length_penalty"] == 0.7
+    assert legacy_res["decoding"]["max_len"] == 12
+
+
+def test_concurrent_lazy_loading_is_thread_safe(artifacts, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from src.models import backbone as backbone_mod
+    from src.training import caption_trainer
+
+    # Fresh service pointing at the same valid artifacts so lazy loading actually runs.
+    service = FeatherLensService(artifacts["paths"])
+    load_calls = {"caption": 0, "encoder": 0}
+    orig_load_cap = caption_trainer.load_caption_checkpoint
+    orig_backbone = backbone_mod.ConvNeXtBackbone
+
+    def counted_load_cap(*args, **kwargs):
+        load_calls["caption"] += 1
+        return orig_load_cap(*args, **kwargs)
+
+    def counted_backbone(*args, **kwargs):
+        load_calls["encoder"] += 1
+        return orig_backbone(*args, **kwargs)
+
+    monkeypatch.setattr(caption_trainer, "load_caption_checkpoint", counted_load_cap)
+    monkeypatch.setattr(backbone_mod, "ConvNeXtBackbone", counted_backbone)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        cap_futs = [pool.submit(service.caption, artifacts["color"], beam_size=2, length_penalty=0.0) for _ in range(4)]
+        cam_futs = [pool.submit(service.gradcam, artifacts["color"], model="scratch") for _ in range(2)]
+        for fut in cap_futs + cam_futs:
+            fut.result()
+
+    assert load_calls["caption"] == 1
+    assert load_calls["encoder"] == 1
+
+
+def test_app_resolve_paths_fallbacks(tmp_path, monkeypatch):
+    from src.gui.app import _resolve_paths, parse_args
+
+    monkeypatch.chdir(tmp_path)
+    custom_dir = tmp_path / "custom"
+    custom_dir.mkdir()
+    bundle = custom_dir / "bundle.json"
+    bundle.write_text("{}", encoding="utf-8")
+
+    fallback_tiny = tmp_path / "classifier" / "tiny.pt"
+    fallback_tiny.parent.mkdir(parents=True)
+    fallback_tiny.write_bytes(b"tiny")
+
+    scratch = tmp_path / "outputs" / "scratch_m2" / "model.pt"
+    scratch.parent.mkdir(parents=True)
+    scratch.write_bytes(b"scratch")
+
+    args = parse_args(["--bundle", str(bundle)])
+    resolved = _resolve_paths(args)
+    assert resolved.encoder_checkpoint == Path("classifier/tiny.pt")
+    assert resolved.scratch_checkpoint == Path("outputs/scratch_m2/model.pt")
+

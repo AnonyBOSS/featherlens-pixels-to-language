@@ -75,19 +75,38 @@ def _colorization_outputs(service: FeatherLensService, image_path: str | None):
         return None, None, None, _friendly(error)
 
 
-def _caption_outputs(service: FeatherLensService, image_path: str | None, beam_size: float) -> str:
+def _caption_outputs(
+    service: FeatherLensService,
+    image_path: str | None,
+    beam_size: float,
+    length_penalty: float | None = None,
+) -> str:
     try:
-        result = service.caption(_require_image(image_path), beam_size=int(beam_size))
-        return (f"**{result['caption']}**\n\n"
-                f"Decoder: `{result['decoder']}`, beam size {result['decoding']['beam_size']}.")
+        result = service.caption(
+            _require_image(image_path),
+            beam_size=int(beam_size),
+            length_penalty=length_penalty,
+        )
+        decoding = result["decoding"]
+        return (
+            f"**{result['caption']}**\n\n"
+            f"Decoder: `{result['decoder']}`, beam size {decoding['beam_size']}, "
+            f"length penalty {decoding['length_penalty']}."
+        )
     except Exception as error:  # noqa: BLE001
         return _friendly(error)
 
 
-def _pipeline_outputs(service: FeatherLensService, image_path: str | None, model: str, beam_size: float):
+def _pipeline_outputs(
+    service: FeatherLensService,
+    image_path: str | None,
+    model: str,
+    beam_size: float,
+    length_penalty: float | None = None,
+):
     labels, overlay, cam_note = _classification_outputs(service, image_path, model, "tiny")
     gray, colorized, _, color_note = _colorization_outputs(service, image_path)
-    caption = _caption_outputs(service, image_path, beam_size)
+    caption = _caption_outputs(service, image_path, beam_size, length_penalty=length_penalty)
     return labels, overlay, gray, colorized, caption, f"{cam_note}\n\n{color_note}"
 
 
@@ -151,9 +170,21 @@ def build_app(service: FeatherLensService):
                 with gr.Column():
                     t_image = gr.Image(type="filepath", label="Bird photo")
                     t_beam = gr.Slider(1, 5, value=3, step=1, label="Beam size (1 = greedy)")
+                    t_lp = gr.Slider(
+                        0.0,
+                        1.5,
+                        value=0.7,
+                        step=0.1,
+                        label="Length penalty (0.0 = raw log-prob, 0.7 = delivered)",
+                    )
                     t_run = gr.Button("Generate caption", variant="primary")
                 t_caption = gr.Markdown()
-            t_run.click(lambda *a: _caption_outputs(service, *a), [t_image, t_beam], [t_caption], api_name="caption")
+            t_run.click(
+                lambda *a: _caption_outputs(service, *a),
+                [t_image, t_beam, t_lp],
+                [t_caption],
+                api_name="caption",
+            )
     return app
 
 
@@ -177,16 +208,33 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    args = parse_args(argv)
-    encoder = args.encoder_checkpoint or args.bundle.parent / "tiny.pt"
-    paths = GuiModelPaths(
-        bundle=args.bundle, scratch_checkpoint=args.scratch_checkpoint,
-        color_checkpoint=args.color_checkpoint, caption_checkpoint=args.caption_checkpoint,
+def _resolve_paths(args: argparse.Namespace) -> GuiModelPaths:
+    if args.encoder_checkpoint is not None:
+        encoder = args.encoder_checkpoint
+    else:
+        beside_bundle = args.bundle.parent / "tiny.pt"
+        encoder = beside_bundle if beside_bundle.is_file() else Path("classifier/tiny.pt")
+    default_scratch = Path("outputs/scratch_m2/model.pt")
+    scratch = (
+        args.scratch_checkpoint
+        if args.scratch_checkpoint is not None
+        else (default_scratch if default_scratch.is_file() else None)
+    )
+    return GuiModelPaths(
+        bundle=args.bundle,
+        scratch_checkpoint=scratch,
+        color_checkpoint=args.color_checkpoint,
+        caption_checkpoint=args.caption_checkpoint,
         encoder_checkpoint=encoder,
         encoder_sha256=None if args.skip_encoder_hash else DEFAULT_ENCODER_SHA256,
-        prepared_dir=args.prepared_dir, device=args.device,
+        prepared_dir=args.prepared_dir,
+        device=args.device,
     )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = parse_args(argv)
+    paths = _resolve_paths(args)
     service = FeatherLensService(paths)
     for name, state in service.status().items():
         print(f"{name}: {state}")

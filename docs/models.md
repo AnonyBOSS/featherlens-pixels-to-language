@@ -226,11 +226,11 @@ All rows above come from `notebooks/kaggle_colorization_benchmark.ipynb` (one T4
 
 ### Review re-run (Kaggle T4, Dec 18)
 
-`notebooks/kaggle_transformer_caption.ipynb` and `notebooks/kaggle_caption_extras.ipynb` re-ran Task 3 end to end on one T4 GPU (about 2 h 35 min in total) to answer the M2 review. Everything was picked on val and then scored once on the official test split. Unique % and Vocab used come from `evaluate_captions` (review F8).
+`notebooks/kaggle_transformer_caption.ipynb` and `notebooks/kaggle_caption_extras.ipynb` re-ran Task 3 end to end on one T4 GPU (about 2 h 35 min in total) to answer the M2 review. Everything was picked on val and then scored once on the official test split. Unique % and Vocab used come from `evaluate_captions`.
 
-**Old numbers re-measured (F2, F9).** Re-scoring the delivered Drive checkpoints with the fixed beam search gives the same BLEU and ROUGE-L as the saved Drive metrics at `k = 3, lp = 0.7` (for example Transformer test BLEU-4 0.6775, LSTM test 0.6801), so the old tables above stand. The only difference is greedy LSTM test Unique % (21.19% re-run vs 21.16% saved, BLEU-4 0.5912 vs 0.5913): about two captions out of 5,794, which fits FP16 decoding on a different GPU. Greedy decoding does not use the beam code at all.
+**Old numbers re-measured.** Re-scoring the delivered Drive checkpoints with the fixed beam search gives the same BLEU and ROUGE-L as the saved Drive metrics at `k = 3, lp = 0.7` (for example Transformer test BLEU-4 0.6775, LSTM test 0.6801), so the old tables above stand. The only difference is greedy LSTM test Unique % (21.19% re-run vs 21.16% saved, BLEU-4 0.5912 vs 0.5913): about two captions out of 5,794, which fits FP16 decoding on a different GPU. Greedy decoding does not use the beam code at all.
 
-**Transformer sweep (F5).** Seed 42, picked by unsmoothed val loss, the same budget the LSTM ablation had:
+**Transformer sweep.** Seed 42, picked by unsmoothed val loss, the same budget the LSTM ablation had:
 
 | Config | Params | Best val loss | Best / run epochs | Stop |
 | --- | ---: | ---: | ---: | --- |
@@ -239,7 +239,7 @@ All rows above come from `notebooks/kaggle_colorization_benchmark.ipynb` (one T4
 | `caption_transformer_wide_reg.yaml` | 8,182,712 | 1.8476 | 29 / 30 | completed |
 | `caption_transformer_wide_reg_ls000.yaml` | 8,182,712 | 1.8512 | 29 / 30 | completed |
 
-**Decoding sweep on val (F12).** `k ∈ {1, 3, 5}` × `lp ∈ {0.0, 0.7, 1.0, 1.3}`, picked by val BLEU-4. Best length penalty for each beam width:
+**Decoding sweep on val.** `k ∈ {1, 3, 5}` × `lp ∈ {0.0, 0.7, 1.0, 1.3}`, picked by val BLEU-4. Best length penalty for each beam width:
 
 | Model | `k=1` | `k=3` | `k=5` | Picked |
 | --- | ---: | ---: | ---: | --- |
@@ -248,7 +248,7 @@ All rows above come from `notebooks/kaggle_colorization_benchmark.ipynb` (one T4
 
 Length penalty barely matters (at `k = 3` the Transformer goes from 0.6942 at `lp = 0.0` to 0.6892 at `lp = 1.3`); beam width matters a lot.
 
-**Official test, picked settings (`k = 3, lp = 0.0`), with the trivial baselines (F1):**
+**Official test, picked settings (`k = 3, lp = 0.0`), with the trivial baselines:**
 
 | Model | Params | BLEU-1 | BLEU-2 | BLEU-3 | BLEU-4 | ROUGE-L | Avg len | Unique % | Vocab used |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -271,7 +271,7 @@ The constant baselines write one sentence for every image ("this bird has wings 
 
 (The Transformer rows of this report were lost to a file-name clash in the analysis tool, fixed in `caption_analysis.py`; its Unique % is in the test table above.)
 
-**Seeds and significance (F5).** Seeds 42, 43 and 44 at `k = 3, lp = 0.0`, mean ± population standard deviation:
+**Seeds and significance.** Seeds 42, 43 and 44 at `k = 3, lp = 0.0`, mean ± population standard deviation:
 
 | Model | Val BLEU-4 | Test BLEU-4 | Test ROUGE-L |
 | --- | ---: | ---: | ---: |

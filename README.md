@@ -91,7 +91,7 @@ python -m src.cli predict --task colorization --checkpoint outputs/color_run/bes
 # Scratch CNN (YAML config; --prepared-dir / --run-dir override the YAML paths; every run is logged to MLflow)
 python -m src.cli train --config configs/cls.yaml --device cuda
 python -m src.cli tune --config configs/cls.yaml --device cuda
-python -m src.cli predict --checkpoint outputs/classification_run/best_model.pt --image path/to/bird.jpg
+python -m src.cli predict --checkpoint outputs/classification_run/best_model.pt --image path/to/bird.jpg  # Drive weights unpack to outputs/scratch_m2/model.pt
 
 # Graphical interface for all three tasks (see "Graphical Interface" below)
 python -m src.gui

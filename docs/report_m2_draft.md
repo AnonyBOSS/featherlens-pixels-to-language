@@ -1,6 +1,6 @@
 # FeatherLens Milestone 2 report: draft content
 
-This file holds the text for the 13-section final report (plan §7.1, review F13), so it
+This file holds the text for the 13-section final report (plan §7.1), so it
 can be pasted into the M1 `report.tex`. Every number here comes from a file in this
 repository or from a run listed in the "Source" notes. Numbers marked **(Kaggle
 re-run)** come from `notebooks/kaggle_transformer_caption.ipynb` and
@@ -67,7 +67,7 @@ different backbone, and it lets the captioners run from a cached feature file.
 | 3 | Seeds | Transformer and tuned LSTM at seeds 42, 43, 44 | — | test BLEU-4 0.6784 ± 0.0056 (Transformer) vs 0.6728 ± 0.0053 (LSTM); val 0.6866 vs 0.6901 |
 | 3 | Vocabulary `min_freq` | 1, 2, 3, 5 | val BLEU-4 | 0.6931 / 0.6921 / 0.6804 / 0.6973; no trend, single seed each, keep 2 |
 
-**Beam search fix (review F2).** The first version let finished hypotheses keep beam
+**Beam search fix.** The first version let finished hypotheses keep beam
 slots and applied the length penalty only at the very end. The new version keeps
 finished captions in a separate pool, always expands `k` live beams, and stops only
 when no live beam can beat the worst pooled caption even at maximum length. On the
@@ -82,10 +82,10 @@ Test: `tests/captioning/test_data_and_transformer.py::test_finished_beams_do_not
   each): both reach 87.92% val top-1, grid 12.80 s, random 11.87 s
   (`docs/models.md`).
 - **M2 scratch CNN:** the recipe (SGD + Nesterov, lr 0.05, 300 epochs, Mixup/CutMix,
-  EMA) was set by hand and checked on val; it is not from the M1 grid (review F15).
+  EMA) was set by hand and checked on val; it is not from the M1 grid.
 - **Task 2:** loss type and freezing (Sec. 4), picked by val content PSNR.
 - **Task 3:** the LSTM had three variants (baseline, wide, wide-reg). To give the
-  Transformer the same budget (review F5) it got four variants, picked on val loss:
+  Transformer the same budget, it got four variants, picked on val loss:
   `caption_transformer.yaml` (3.88M), `caption_transformer_wide.yaml`,
   `caption_transformer_wide_reg.yaml` and `caption_transformer_wide_reg_ls000.yaml`
   (8.18M each). Then `k` and `lp` were swept on val only; `min_freq` in the extras run.
@@ -101,12 +101,12 @@ Task 1 scratch CNN curves, Task 2 L1/MSE curves, Task 3 Transformer vs LSTM val 
 
 - **Task 1:** top-1, macro precision / recall / F1, top-5, confusion matrix.
 - **Task 2:** PSNR, MAE (0–255), SSIM and Lab L1, each on the photo area (content) and
-  on the full padded canvas (review F11). Content scores are the headline because white
+  on the full padded canvas. Content scores are the headline because white
   padding is trivially easy.
 - **Task 3:** corpus BLEU-1..4 against all 10 references per image (clipped counts,
   closest reference length, Chen & Cherry smoothing), ROUGE-L (LCS F-score), and
-  diversity: unique-caption % and distinct words used (review F8,
-  `src/evaluation/caption_metrics.py::caption_diversity`). Our BLEU matches
+  diversity: unique-caption % and distinct words used
+  (`src/evaluation/caption_metrics.py::caption_diversity`). Our BLEU matches
   `nltk.corpus_bleu` (`tests/captioning/test_nltk_bleu_parity.py`).
 
 Task 2, official test (5,794 images), selected L1 frozen checkpoint:
@@ -137,7 +137,7 @@ Task 3, review re-run (Kaggle T4), official test, settings picked on val (`k = 3
 | Nearest training neighbour | 0 | 0.8831 | 0.4413 | 0.6056 | 38.47% | 404 | — |
 
 The equal BLEU-1 on val and test (0.9247) was re-measured from the checkpoints and is a
-coincidence; BLEU-2..4 differ (review F9).
+coincidence; BLEU-2..4 differ.
 
 ## 8. Explainability
 
@@ -163,7 +163,7 @@ coincidence; BLEU-2..4 differ (review F9).
 
 BLIP writes short generic captions in a different style from CUB's, so its BLEU is low
 for reasons of style as much as quality; it is a reference point, not a fair rival.
-The constant and nearest-neighbour baselines (review F1) test whether our decoders look
+The constant and nearest-neighbour baselines test whether our decoders look
 at the image at all: a fixed sentence written for every image, and the caption of the
 most similar training image under the same frozen features.
 
@@ -176,7 +176,7 @@ most similar training image under the same frozen features.
   seed-to-seed spread (about 0.0055 BLEU-4). The paired bootstrap on the seed-42
   checkpoints gives Transformer − LSTM +0.0059 BLEU-4 (95% CI +0.0017 to +0.0101), about
   one seed standard deviation, and on val the LSTM is ahead. So the choice is a
-  tie on quality. Within the Transformer family the wide config won on val loss (F5).
+  tie on quality. Within the Transformer family the wide config won on val loss.
   The GUI keeps the delivered LSTM, which also gives one attention map per word.
 
 ## 11. Failures and limitations
