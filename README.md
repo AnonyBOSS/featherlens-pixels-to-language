@@ -122,9 +122,8 @@ Model files are too large for Git and live in the team Drive folder linked in th
 | `selected_caption_transformer_224.zip` | all files -> `outputs/cap_transf/` | Task 3 delivered base Transformer (`lp=0.7`) |
 | `selected_caption_transformer_wide_224.zip` | all files -> `outputs/caption_transformer_wide/` | Task 3 Wide Transformer (`configs/caption_transformer_wide.yaml`, seed 42, `lp=0.0`; `best.pt`, `best.pt.sha256`, `vocab.json`; local `--run-dir` defaults to `outputs/cap_transf_wide/`) |
 | `spatial_{train,val,test}_224.pt` | `outputs/cache/` | Task 3 caption training and evaluation |
-| `task3_combined_plots/` | Optional (`outputs/task3_combined_plots/`) | Combined Task 3 attention and metric report figures |
 
-`SHA256SUMS.txt` in the same folder lists digests for all Drive archives, standalone `tiny.pt` (+ `tiny.pt.sha256`), feature caches, and plots (`Team18_ConvNeXt_Tiny_Base_Ensemble.zip` also carries its own internal `SHA256SUMS.json`, and each caption zip includes `best.pt.sha256`). Check with `sha256sum -c` (or `Get-FileHash` on Windows) before use.
+`SHA256SUMS.txt` in the same folder lists digests for all Drive archives, feature caches, and `tiny.pt` (+ `tiny.pt.sha256`) (`Team18_ConvNeXt_Tiny_Base_Ensemble.zip` also carries its own internal `SHA256SUMS.json`, and each caption zip includes `best.pt.sha256`). Check with `sha256sum -c` (or `Get-FileHash` on Windows) before use.
 
 ## Graphical Interface
 
