@@ -101,8 +101,12 @@ class SIGGRAPH17Generator(nn.Module):
 
     def forward(self, lightness: torch.Tensor) -> torch.Tensor:
         """Automatic mode (no hints): ``lightness`` is CIE L in [0, 100]; returns ab in Lab units."""
+        # Same as the authors' release (colorizers/siggraph17.py): with no user hints the ab
+        # hint channels and the hint mask are all zero. Shifting the mask to -0.5 (as the
+        # older interactive code did) tells the network "no information" in a way these
+        # weights were not released for and drops it ~5 dB below the grayscale input.
         zeros = torch.zeros_like(lightness)
-        x = torch.cat(((lightness - _L_CENT) / _L_NORM, zeros, zeros, zeros - 0.5), dim=1)
+        x = torch.cat(((lightness - _L_CENT) / _L_NORM, zeros, zeros, zeros), dim=1)
         conv1_2 = self.model1(x)
         conv2_2 = self.model2(conv1_2[:, :, ::2, ::2])
         conv3_3 = self.model3(conv2_2[:, :, ::2, ::2])

@@ -382,6 +382,20 @@ def test_published_colorizers_ignore_autocast():
     assert seen == [torch.float32] and ab.dtype == torch.float32
 
 
+def test_siggraph17_automatic_mode_feeds_zero_hints_and_mask():
+    # The released SIGGRAPH17 demo runs with ab hints = 0 and mask = 0; a -0.5 mask made it
+    # score ~5 dB PSNR below the zero-chroma baseline on CUB.
+    from src.evaluation.published_colorizers import PublishedColorizer
+
+    model = PublishedColorizer("siggraph17", pretrained=False).eval()
+    seen = []
+    model.generator.model1[0].register_forward_hook(lambda mod, inputs, out: seen.append(inputs[0]))
+    with torch.no_grad():
+        model(None, torch.rand(1, 1, 32, 32))
+    x = seen[0]
+    assert x.shape[1] == 4 and torch.equal(x[:, 1:], torch.zeros_like(x[:, 1:]))
+
+
 def test_cli_requires_checkpoint_or_baseline(capsys):
     with pytest.raises(SystemExit):
         cm.main(["--device", "cpu"])
