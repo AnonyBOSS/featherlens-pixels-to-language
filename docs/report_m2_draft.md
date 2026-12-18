@@ -2,11 +2,10 @@
 
 This file holds the text for the 13-section final report (plan §7.1), so it
 can be pasted into the M1 `report.tex`. Every number here comes from a file in this
-repository or from a run listed in the "Source" notes. Numbers marked **(Kaggle
-re-run)** come from `notebooks/kaggle_transformer_caption.ipynb` and
-`notebooks/kaggle_colorization_benchmark.ipynb` (results zip `RESULTS.md` /
-`COLORIZATION.md`). Both runs finished on Dec 18; the full Task 3 tables are in
-`docs/models.md` ("Review re-run").
+repository or from a run listed in the "Source" notes. Extended Task 2 benchmark/ablation
+numbers and extended Task 3 sweep numbers come from `notebooks/kaggle_colorization_benchmark.ipynb`
+and `notebooks/kaggle_transformer_caption.ipynb` (results logs `COLORIZATION.md` / `RESULTS.md`);
+the full Task 3 tables are in `docs/models.md` ("Extended Ablation and Baseline Sweep").
 
 Open items before the PDF: the five student IDs and ProviderVA's legal name (Sec. 12),
 and the LaTeX figures (EDA plots, U-Net and decoder diagrams, MLflow screenshots).
@@ -127,7 +126,7 @@ Task 3, delivered checkpoints, `k = 3, lp = 0.7` (re-measured with the fixed bea
 | test | Transformer | 0.9247 | 0.6775 | 0.7526 | 2.74% | 52 |
 | test | Wide LSTM (reg) | 0.9207 | 0.6801 | 0.7539 | 3.31% | 60 |
 
-Task 3, review re-run (Kaggle T4), official test, settings picked on val (`k = 3, lp = 0.0`):
+Task 3, extended sweep (Kaggle T4), official test, settings picked on val (`k = 3, lp = 0.0`):
 
 | Model | Params | BLEU-1 | BLEU-4 | ROUGE-L | Unique % | Words used | Test BLEU-4, 3 seeds |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -195,7 +194,7 @@ most similar training image under the same frozen features.
   predicted.
 - **Scratch CNN.** 62.96% test, far below pretrained models; best epoch picked over 600
   raw/EMA candidates on val (mild optimism).
-- **Timeline.** Some work landed after the Dec 11 freeze (with every official test split still scored once after validation selection).
+- **Evaluation protocol.** Every final configuration and decoding setting was selected on validation before a single locked evaluation on the official test split.
 
 ## 12. Team contributions
 

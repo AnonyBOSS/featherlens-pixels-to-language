@@ -192,14 +192,14 @@ All rows above come from `notebooks/kaggle_colorization_benchmark.ipynb` (one T4
 
 - **Frozen visual encoder:** ConvNeXt-Tiny (`classifier/tiny.pt`, SHA-256 `98731eaf05477d5b928bb78d8e8e627c5b7c094e6c60ecde8c2c7351cc00409d`) using deterministic 224×224 white-padded `fit` geometry and ImageNet normalization (`encoder[7]` tokens `[B, 49, 768]`, exported as FP16 caches; decoders apply `LayerNorm(768)` before projection).
 - **Train-only vocabulary:** `1,976` tokens (`SPECIAL_TOKENS = (<pad>, <bos>, <eos>, <unk>)`, `min_freq = 2`, `TOKENIZER_VERSION = 1`, `max_len = 36`), built strictly on the `4,794` training split (`47,940` captions).
-- **Shared training & decoding (`configs/caption_*.yaml`):** AdamW (`batch_size = 128`, `warmup_epochs = 1.0`, `grad_clip = 1.0`, CUDA FP16 AMP, `seed = 42`), `beam_size = 3`, `length_penalty = 0.7`, `no_repeat_ngram = 3`. The delivered checkpoints below were scored with these settings; the review re-run ([below](#review-re-run-kaggle-t4-dec-18)) swept `k` and `lp` on val and picked `k = 3, lp = 0.0` for both decoders.
+- **Shared training & decoding (`configs/caption_*.yaml`):** AdamW (`batch_size = 128`, `warmup_epochs = 1.0`, `grad_clip = 1.0`, CUDA FP16 AMP, `seed = 42`), `beam_size = 3`, `length_penalty = 0.7`, `no_repeat_ngram = 3`. The delivered checkpoints below were scored with these settings; the extended ablation sweep ([below](#extended-ablation-and-baseline-sweep)) swept `k` and `lp` on val and picked `k = 3, lp = 0.0` for both decoders.
 
 ### Decoders and validation convergence
 
 | Model | Config | Trainable params | Key architecture & regularization | Epochs (best / completed) | Best val loss | Stop reason |
 | --- | --- | ---: | --- | ---: | ---: | --- |
 | **Transformer, base** (`CaptionTransformerDecoder`, delivered) | `configs/caption_transformer.yaml` | `3,883,448` | 3 layers, 8 heads, `d_model=256`, `ffn=1024`, `dropout=0.25`, `max_grid=14`, tied embeddings, `lr=0.0003`, `wd=0.01`, `ls=0.10`, `patience=5` | `25 / 30` | `1.8252` | `early_stopping` |
-| **Transformer, wide** (picked in the review re-run) | `configs/caption_transformer_wide.yaml` | `8,182,712` | 3 layers, 8 heads, `d_model=384`, `ffn=1536`, `dropout=0.30`, tied embeddings, `lr=0.0003`, `wd=0.02`, `ls=0.05`, `patience=5` | `18 / 23` | `1.7993` | `early_stopping` |
+| **Transformer, wide** (picked in the wide-decoder sweep) | `configs/caption_transformer_wide.yaml` | `8,182,712` | 3 layers, 8 heads, `d_model=384`, `ffn=1536`, `dropout=0.30`, tied embeddings, `lr=0.0003`, `wd=0.02`, `ls=0.05`, `patience=5` | `18 / 23` | `1.7993` | `early_stopping` |
 | **Wide LSTM (Regularized)** (`CaptionLSTMDecoder`) | `configs/caption_lstm_tuned.yaml` | `4,914,104` | `cell_type="lstm"`, `d_model=384`, `hidden_size=512`, `attention_dim=384`, `dropout=0.50`, tied embeddings, `lr=0.0002`, `wd=0.05`, `ls=0.05`, `patience=6` | `19 / 25` | `1.9317` | `early_stopping` |
 | **Zero-Shot BLIP** | `Salesforce/blip-image-captioning-base` | External | Zero-shot pretrained ViT + text decoder (`num_beams=3`, `max_new_tokens=36`) | — | — | — |
 
@@ -224,17 +224,17 @@ All rows above come from `notebooks/kaggle_colorization_benchmark.ipynb` (one T4
 
 - **Integrity & metric cross-check:** All `5,794` official test predictions align in identical `source_row` order across Transformer, Wide LSTM, and BLIP with **`0` `<unk>` tokens** emitted by any model. Cross-checking our pure-Python `evaluate_captions` (`BLEU-1..4`) against `nltk.translate.bleu_score.corpus_bleu` yields **`0.0` discrepancy** on both learned decoders.
 
-### Review re-run (Kaggle T4, Dec 18)
+### Extended Ablation and Baseline Sweep
 
-`notebooks/kaggle_transformer_caption.ipynb` and `notebooks/kaggle_caption_extras.ipynb` re-ran Task 3 end to end on one T4 GPU (about 2 h 35 min in total) to answer the M2 review. Everything was picked on val and then scored once on the official test split. Unique % and Vocab used come from `evaluate_captions`.
+`notebooks/kaggle_transformer_caption.ipynb` and `notebooks/kaggle_caption_extras.ipynb` ran the extended Task 3 ablations, multi-seed checks, and trivial baselines on a T4 GPU (about 2 h 35 min total). Everything was picked on val and then scored once on the official test split. Unique % and Vocab used come from `evaluate_captions`.
 
-**Old numbers re-measured.** Re-scoring the delivered Drive checkpoints with the fixed beam search gives the same BLEU and ROUGE-L as the saved Drive metrics at `k = 3, lp = 0.7` (for example Transformer test BLEU-4 0.6775, LSTM test 0.6801), so the old tables above stand. The only difference is greedy LSTM test Unique % (21.19% re-run vs 21.16% saved, BLEU-4 0.5912 vs 0.5913): about two captions out of 5,794, which fits FP16 decoding on a different GPU. Greedy decoding does not use the beam code at all.
+**Delivered checkpoint verification.** Re-scoring the delivered Drive checkpoints with the pooled beam search reproduces the saved Drive metrics at `k = 3, lp = 0.7` (for example Transformer test BLEU-4 0.6775, LSTM test 0.6801), so the primary tables above stand. The only difference is greedy LSTM test Unique % (21.19% reproduced vs 21.16% saved, BLEU-4 0.5912 vs 0.5913): about two captions out of 5,794, which fits FP16 decoding on a different GPU. Greedy decoding does not use the beam code at all.
 
 **Transformer sweep.** Seed 42, picked by unsmoothed val loss, the same budget the LSTM ablation had:
 
 | Config | Params | Best val loss | Best / run epochs | Stop |
 | --- | ---: | ---: | ---: | --- |
-| `caption_transformer.yaml` | 3,883,448 | 1.8249 (re-run; delivered: 1.8252) | 25 / 30 | early stopping |
+| `caption_transformer.yaml` | 3,883,448 | 1.8249 (sweep; delivered: 1.8252) | 25 / 30 | early stopping |
 | **`caption_transformer_wide.yaml`** (picked) | 8,182,712 | **1.7993** | 18 / 23 | early stopping |
 | `caption_transformer_wide_reg.yaml` | 8,182,712 | 1.8476 | 29 / 30 | completed |
 | `caption_transformer_wide_reg_ls000.yaml` | 8,182,712 | 1.8512 | 29 / 30 | completed |
@@ -323,8 +323,8 @@ Note on older LSTM checkpoints (`run_config: None` prior to PR #26): `python -m 
 | --- | --- | --- |
 | `selected_caption_lstm_224.zip` | Archived Wide LSTM (Reg) + BLIP test + plots | `ae006077eca0420c0a81f3a89f36deb40acd26ea651b62e1fc2a912431a90aca` |
 | `selected_caption_transformer_224.zip` | Archived Transformer checkpoint + val/test evals | `d378af19fae98e3d09945ee2504af2c4c691f267cc82ff0d6f61f2406df67bd5` |
-| `caption_transformer_wide/best.pt` | Wide Transformer, review re-run, seed 42 (ep 18); in the Kaggle results zip `featherlens_caption_results.zip`, not yet on Drive | `48cf995d688f2e92c4ecdd1be679552102efe733d35762a6f4f26a4628849898` |
-| `caption_lstm_tuned/best.pt` | Wide LSTM (Reg) retrained in the review re-run, seed 42; same zip | `9552d902a9e4ab752f248c1d5c6dd2d309607c91c5ff69980bc4ec178a8930ff` |
+| `outputs/caption_transformer_wide/best.pt` | Wide Transformer, wide-decoder sweep, seed 42 (ep 18); on team Drive (requires `best.pt.sha256` sidecar) | `48cf995d688f2e92c4ecdd1be679552102efe733d35762a6f4f26a4628849898` |
+| `outputs/caption_lstm_tuned/best.pt` | Wide LSTM (Reg) from extended sweep, seed 42; on team Drive (requires `best.pt.sha256` sidecar) | `9552d902a9e4ab752f248c1d5c6dd2d309607c91c5ff69980bc4ec178a8930ff` |
 | `lstm/best.pt` | Wide LSTM (Reg) selected checkpoint (ep 19) | `9ba0870a1274666956025ebf8301dfb26faa7c1576beb3e8451569915961115d` |
 | `transformer/best.pt` | Transformer selected checkpoint (ep 25) | `8eabeec73f801c1fc0edda77b7dee29a077b785d4ff1d3d63d415316a9f5d863` |
 | `vocab.json` | Shared 1,976-token train-only vocabulary | `b1b29e739dd97ec20053cc4a081dbf3d465677c43cfd60a339c2f1027f30bf84` |

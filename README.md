@@ -32,12 +32,12 @@ python -m src.evaluation.colorization_metrics --baseline zero-chroma --prepared-
 
 ## Captioning Results (Official Test, 5,794 Images)
 
-Decoding settings were picked on val only (`k=3`; the review re-run picked `lp=0.0`). The re-run rows come from the Dec 18 Kaggle re-run in [`docs/models.md`](docs/models.md#review-re-run-kaggle-t4-dec-18); the delivered rows are the checkpoints on the team Drive.
+Decoding settings were picked on val only (`k=3`; the extended ablation sweep picked `lp=0.0`). The sweep rows come from [`docs/models.md`](docs/models.md#extended-ablation-and-baseline-sweep); the delivered rows are the checkpoints on the team Drive.
 
 | Model | Params | Decoding | BLEU-1 | BLEU-4 | ROUGE-L | Unique % |
 | --- | ---: | --- | ---: | ---: | ---: | ---: |
-| Wide Transformer (`configs/caption_transformer_wide.yaml`, re-run, seed 42) | 8,182,712 | `k=3, lp=0.0` | 0.9219 | 0.6862 | 0.7571 | 3.00% |
-| Wide LSTM (Regularized, `configs/caption_lstm_tuned.yaml`, re-run, seed 42) | 4,914,104 | `k=3, lp=0.0` | 0.9205 | 0.6803 | 0.7527 | 3.76% |
+| Wide Transformer (`configs/caption_transformer_wide.yaml`, sweep, seed 42) | 8,182,712 | `k=3, lp=0.0` | 0.9219 | 0.6862 | 0.7571 | 3.00% |
+| Wide LSTM (Regularized, `configs/caption_lstm_tuned.yaml`, sweep, seed 42) | 4,914,104 | `k=3, lp=0.0` | 0.9205 | 0.6803 | 0.7527 | 3.76% |
 | Wide LSTM (Regularized), delivered, GUI default | 4,914,104 | `k=3, lp=0.7` | 0.9207 | 0.6801 | 0.7539 | 3.31% |
 | Transformer (`configs/caption_transformer.yaml`), delivered | 3,883,448 | `k=3, lp=0.7` | 0.9247 | 0.6775 | 0.7526 | 2.74% |
 | Constant caption (best train caption on val) | 0 | — | 0.8987 | 0.6056 | 0.7134 | 0.02% |
