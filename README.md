@@ -104,7 +104,7 @@ python -m pytest -q
 ```
 
 Drive prerequisites for Task 3 CLI reproduction:
-- `classifier/tiny.pt` and `classifier/tiny.pt.sha256` (`SHA-256: 98731eaf05477d5b928bb78d8e8e627c5b7c094e6c60ecde8c2c7351cc00409d`) for single-image `python -m src.cli predict --task caption`.
+- `classifier/tiny.pt` and `classifier/tiny.pt.sha256` (`SHA-256: 98731eaf05477d5b928bb78d8e8e627c5b7c094e6c60ecde8c2c7351cc00409d`) for single-image `python -m src.cli predict --task caption` (also available standalone at Drive root as `tiny.pt` + `tiny.pt.sha256`).
 - `outputs/cache/spatial_{train,val,test}_224.pt` (and `.sha256` sidecars / verified YAML digests) for `train --task caption` and `evaluate --task caption`.
 
 ## Trained Weights (Team Drive)
@@ -114,14 +114,18 @@ Model files are too large for Git and live in the team Drive folder linked in th
 | Drive file | Unzip / copy to | Used by |
 | --- | --- | --- |
 | `Team18_ConvNeXt_Tiny_Base_Ensemble.zip` | `featherlens-pretrained/classifier/*` -> `classifier/` | Task 1 ensemble CLI and GUI (`bundle.json`, `tiny.pt`, `base.pt`) |
+| `tiny.pt`, `tiny.pt.sha256` | `classifier/` | Standalone frozen ConvNeXt-Tiny encoder for Tasks 2–3 |
 | `selected_scratch_resnet_224.zip` | `selected_scratch_resnet_224/model.pt` -> `outputs/scratch_m2/model.pt` | Task 1 scratch CNN (GUI `--scratch-checkpoint`) |
 | `selected_resnet50_320.zip` | `selected_resnet50_320/` -> `outputs/resnet50_320/` | Task 1 ResNet-50 comparison |
 | `Task2_Colorization_Weights_For_Loay.zip` | `color_l1_frozen/best.pt` -> `outputs/color_run/best.pt` | Task 2 colorization CLI and GUI (selected L1 frozen run) |
-| `selected_caption_lstm_224.zip` | all files -> `outputs/cap_lstm_tuned/` | Task 3 LSTM captioning CLI and GUI |
-| `selected_caption_transformer_224.zip` | all files -> `outputs/cap_transf/` | Task 3 Transformer captioning |
+| `selected_caption_lstm_224.zip` | all files -> `outputs/cap_lstm_tuned/` | Task 3 delivered Wide LSTM (`lp=0.7` CLI and GUI default) |
+| `selected_caption_transformer_224.zip` | all files -> `outputs/cap_transf/` | Task 3 delivered base Transformer (`lp=0.7`) |
+| `outputs/caption_transformer_wide/*` | `outputs/caption_transformer_wide/` (`best.pt` + `best.pt.sha256`) | Task 3 Wide Transformer (`configs/caption_transformer_wide.yaml`, seed 42, `lp=0.0`; local `--run-dir` defaults to `outputs/cap_transf_wide/`) |
+| `outputs/caption_lstm_tuned/*` | `outputs/caption_lstm_tuned/` (`best.pt` + `best.pt.sha256`) | Task 3 sweep Wide LSTM (Regularized, seed 42, `lp=0.0`); distinct from the delivered `lp=0.7` GUI default in `outputs/cap_lstm_tuned/` |
 | `spatial_{train,val,test}_224.pt` | `outputs/cache/` | Task 3 caption training and evaluation |
+| `task3_combined_plots/` | Optional (`outputs/task3_combined_plots/`) | Combined Task 3 attention and metric report figures |
 
-`SHA256SUMS.txt` in the same folder lists digests for the feature caches and the caption and scratch zips; the ensemble zip carries its own `SHA256SUMS.json`. Check with `sha256sum -c` (or `Get-FileHash` on Windows) before use.
+`SHA256SUMS.txt` in the same folder lists digests for all Drive archives, standalone checkpoints, `.sha256` sidecars, feature caches, and plots (`Team18_ConvNeXt_Tiny_Base_Ensemble.zip` also carries its own internal `SHA256SUMS.json`). Check with `sha256sum -c` (or `Get-FileHash` on Windows) before use.
 
 ## Graphical Interface
 
