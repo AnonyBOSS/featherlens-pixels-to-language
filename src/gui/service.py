@@ -61,6 +61,7 @@ class GuiModelPaths:
     encoder_sha256: str | None = DEFAULT_ENCODER_SHA256
     prepared_dir: Path = Path("preparation")
     device: str = "cpu"
+    caption_alt_checkpoint: Path | None = None
 
 
 def _existing(path: Path | None, what: str) -> Path:
@@ -87,30 +88,63 @@ def _content_box(mask_hw: torch.Tensor) -> tuple[int, int, int, int]:
     return int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
 
 
+def _caption_label(path: Path) -> str:
+    lowered = str(path).lower()
+    if "transformer" in lowered or "transf" in lowered:
+        return "Wide Transformer" if "wide" in lowered else "Transformer"
+    return "Wide LSTM"
+
+
 class FeatherLensService:
     """Load the three task models on demand and run single-image inference."""
 
-    def __init__(self, paths: GuiModelPaths) -> None:
+    def __init__(
+        self,
+        paths: GuiModelPaths,
+        *,
+        caption_alt_checkpoint: Path | None = None,
+    ) -> None:
         self.paths = paths
+        self.caption_alt_checkpoint = (
+            caption_alt_checkpoint if caption_alt_checkpoint is not None else paths.caption_alt_checkpoint
+        )
         self.device = torch.device(paths.device)
         self._lock = threading.RLock()
         self._classifier = None
         self._scratch = None
         self._colorizer = None
-        self._caption = None
+        self._captions: dict[str, tuple[Any, Any, dict[str, Any], dict[str, Any]]] = {}
         self._encoder = None
         self._class_names: list[str] | None = None
+
+    def _caption_entries(self) -> list[tuple[str, Path | None]]:
+        entries: list[tuple[str, Path | None]] = []
+        primary = self.paths.caption_checkpoint
+        primary_label = _caption_label(primary) if primary is not None else "Wide LSTM"
+        entries.append((primary_label, primary))
+        if self.caption_alt_checkpoint is not None:
+            alt_label = _caption_label(self.caption_alt_checkpoint)
+            if alt_label == primary_label:
+                alt_label = "Secondary captioner"
+            entries.append((alt_label, self.caption_alt_checkpoint))
+        return entries
 
     # ------------------------------------------------------------------ status
     def status(self) -> dict[str, str]:
         """Describe which tasks are ready, for the GUI header."""
-        return {
+        report = {
             "Classification (ensemble)": _check_status(self.paths.bundle, require_sidecar=True),
             "Classification (scratch CNN)": _check_status(self.paths.scratch_checkpoint),
             "Colorization": _check_status(self.paths.color_checkpoint),
             "Captioning decoder": _check_status(self.paths.caption_checkpoint, require_sidecar=True),
             "Captioning encoder (tiny.pt)": _check_status(self.paths.encoder_checkpoint, require_sidecar=True),
         }
+        if self.caption_alt_checkpoint is not None:
+            alt_label = self._caption_entries()[-1][0]
+            report[f"Captioning decoder ({alt_label})"] = _check_status(
+                self.caption_alt_checkpoint, require_sidecar=True
+            )
+        return report
 
     def classifier_choices(self) -> list[str]:
         choices = []
@@ -119,6 +153,15 @@ class FeatherLensService:
         if self.paths.scratch_checkpoint is not None and Path(self.paths.scratch_checkpoint).is_file():
             choices.append("scratch")
         return choices or ["ensemble"]
+
+    def caption_choices(self) -> list[str]:
+        choices = [
+            label for label, path in self._caption_entries()
+            if path is not None and Path(path).is_file()
+        ]
+        if choices:
+            return choices
+        return [self._caption_entries()[0][0]]
 
     # ---------------------------------------------------------- classification
     def _load_classifier(self):
@@ -273,14 +316,33 @@ class FeatherLensService:
         return result
 
     # -------------------------------------------------------------- captioning
-    def _load_caption(self):
+    def _resolve_caption_target(self, model: str | None) -> tuple[str, Path]:
+        entries = self._caption_entries()
+        if model is None:
+            label, path = entries[0]
+            return label, _existing(path, "caption checkpoint")
+
+        query = model.strip().lower()
+        for label, path in entries:
+            if query == label.lower():
+                return label, _existing(path, f"caption checkpoint ({label})")
+        if query in {"lstm", "transformer"}:
+            for label, path in entries:
+                lower_label = label.lower()
+                lower_path = str(path).lower() if path is not None else ""
+                if query in lower_label or query in lower_path:
+                    return label, _existing(path, f"caption checkpoint ({label})")
+        available = [label for label, _ in entries]
+        raise ValueError(f"unknown caption model {model!r}; choose from {available}")
+
+    def _load_caption(self, model: str | None = None):
+        _, target_path = self._resolve_caption_target(model)
+        cache_key = str(target_path.resolve())
         with self._lock:
-            if self._caption is None:
+            if cache_key not in self._captions:
                 from src.training.caption_trainer import load_caption_checkpoint, load_caption_run_config
 
-                decoder, vocabulary, payload = load_caption_checkpoint(
-                    _existing(self.paths.caption_checkpoint, "caption checkpoint"), device=self.device
-                )
+                decoder, vocabulary, payload = load_caption_checkpoint(target_path, device=self.device)
                 run_config = payload.get("run_config")
                 if run_config is None:
                     config_path = CONFIG_DIR / f"caption_{payload['decoder']['name']}.yaml"
@@ -291,8 +353,8 @@ class FeatherLensService:
                         }
                     else:
                         run_config = {}
-                self._caption = (decoder, vocabulary, payload, run_config)
-            return self._caption
+                self._captions[cache_key] = (decoder, vocabulary, payload, run_config)
+            return self._captions[cache_key]
 
     def _load_encoder(self):
         with self._lock:
@@ -311,9 +373,10 @@ class FeatherLensService:
         *,
         beam_size: int | None = None,
         length_penalty: float | None = None,
+        model: str | None = None,
     ) -> dict[str, Any]:
-        """Caption one image with the frozen encoder and the trained decoder."""
-        decoder, vocabulary, payload, run_config = self._load_caption()
+        """Caption one image with the frozen encoder and the chosen trained decoder."""
+        decoder, vocabulary, payload, run_config = self._load_caption(model)
         image_size = int(run_config.get("image_size", 224))
         decoding = {
             "beam_size": int(run_config.get("beam_size", 3) if beam_size is None else beam_size),

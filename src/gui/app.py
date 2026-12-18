@@ -80,12 +80,14 @@ def _caption_outputs(
     image_path: str | None,
     beam_size: float,
     length_penalty: float | None = None,
+    caption_model: str | None = None,
 ) -> str:
     try:
         result = service.caption(
             _require_image(image_path),
             beam_size=int(beam_size),
             length_penalty=length_penalty,
+            model=caption_model,
         )
         decoding = result["decoding"]
         return (
@@ -97,12 +99,19 @@ def _caption_outputs(
         return _friendly(error)
 
 
+def _default_length_penalty_for_choice(choice: str) -> float:
+    lowered = choice.lower()
+    if "wide" in lowered and ("transformer" in lowered or "transf" in lowered):
+        return 0.0
+    return 0.7
+
+
 def _default_length_penalty(service: FeatherLensService) -> float:
     """Use 0.0 by default for wide sweep checkpoints and 0.7 for delivered ones."""
     checkpoint = service.paths.caption_checkpoint
     if checkpoint is not None and "wide" in str(checkpoint).lower():
         return 0.0
-    return 0.7
+    return _default_length_penalty_for_choice(service.caption_choices()[0])
 
 
 def _pipeline_outputs(
@@ -111,12 +120,15 @@ def _pipeline_outputs(
     model: str,
     beam_size: float,
     length_penalty: float | None = None,
+    caption_model: str | None = None,
 ):
     if not image_path:
         return None, None, None, None, "", "Upload a bird photo first."
     labels, overlay, cam_note = _classification_outputs(service, image_path, model, "tiny")
     gray, colorized, _, color_note = _colorization_outputs(service, image_path)
-    caption = _caption_outputs(service, image_path, beam_size, length_penalty=length_penalty)
+    caption = _caption_outputs(
+        service, image_path, beam_size, length_penalty=length_penalty, caption_model=caption_model
+    )
     return labels, overlay, gray, colorized, caption, f"{cam_note}\n\n{color_note}"
 
 
@@ -125,6 +137,8 @@ def build_app(service: FeatherLensService):
     import gradio as gr
 
     choices = service.classifier_choices()
+    caption_choices = service.caption_choices()
+    default_caption = caption_choices[0]
     default_lp = _default_length_penalty(service)
     with gr.Blocks(title=_TITLE, analytics_enabled=False) as app:
         gr.Markdown(f"# {_TITLE}\n{_INTRO}")
@@ -136,6 +150,7 @@ def build_app(service: FeatherLensService):
                 with gr.Column():
                     image = gr.Image(type="filepath", label="Bird photo")
                     model = gr.Dropdown(choices, value=choices[0], label="Classifier")
+                    cap_model = gr.Dropdown(caption_choices, value=default_caption, label="Caption model")
                     beam = gr.Slider(1, 5, value=3, step=1, label="Caption beam size")
                     lp = gr.Slider(
                         0.0,
@@ -153,7 +168,8 @@ def build_app(service: FeatherLensService):
                 gray = gr.Image(label="Grayscale input")
                 colorized = gr.Image(label="Colorized")
             notes = gr.Markdown()
-            run.click(lambda *a: _pipeline_outputs(service, *a), [image, model, beam, lp],
+            cap_model.change(_default_length_penalty_for_choice, [cap_model], [lp], queue=False)
+            run.click(lambda *a: _pipeline_outputs(service, *a), [image, model, beam, lp, cap_model],
                       [labels, cam, gray, colorized, caption, notes], api_name="pipeline")
 
         with gr.Tab("Classification + Grad-CAM"):
@@ -187,6 +203,7 @@ def build_app(service: FeatherLensService):
             with gr.Row():
                 with gr.Column():
                     t_image = gr.Image(type="filepath", label="Bird photo")
+                    t_model = gr.Dropdown(caption_choices, value=default_caption, label="Caption model")
                     t_beam = gr.Slider(1, 5, value=3, step=1, label="Beam size (1 = greedy)")
                     t_lp = gr.Slider(
                         0.0,
@@ -197,9 +214,10 @@ def build_app(service: FeatherLensService):
                     )
                     t_run = gr.Button("Generate caption", variant="primary")
                 t_caption = gr.Markdown(label="Caption")
+            t_model.change(_default_length_penalty_for_choice, [t_model], [t_lp], queue=False)
             t_run.click(
                 lambda *a: _caption_outputs(service, *a),
-                [t_image, t_beam, t_lp],
+                [t_image, t_beam, t_lp, t_model],
                 [t_caption],
                 api_name="caption",
             )
@@ -214,6 +232,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                         help="Optional from-scratch CNN best_model.pt to compare with the ensemble")
     parser.add_argument("--color-checkpoint", type=Path, default=Path("outputs/color_run/best.pt"))
     parser.add_argument("--caption-checkpoint", type=Path, default=Path("outputs/cap_lstm_tuned/best.pt"))
+    parser.add_argument("--caption-alt-checkpoint", type=Path,
+                        help="Optional second caption checkpoint (auto-detects outputs/caption_transformer_wide/best.pt)")
     parser.add_argument("--encoder-checkpoint", type=Path,
                         help="Frozen caption encoder; defaults to tiny.pt beside --bundle")
     parser.add_argument("--skip-encoder-hash", action="store_true",
@@ -238,6 +258,16 @@ def _resolve_paths(args: argparse.Namespace) -> GuiModelPaths:
         if args.scratch_checkpoint is not None
         else (default_scratch if default_scratch.is_file() else None)
     )
+    default_alt = Path("outputs/caption_transformer_wide/best.pt")
+    caption_alt = (
+        args.caption_alt_checkpoint
+        if args.caption_alt_checkpoint is not None
+        else (
+            default_alt
+            if default_alt.is_file() and default_alt != args.caption_checkpoint
+            else None
+        )
+    )
     return GuiModelPaths(
         bundle=args.bundle,
         scratch_checkpoint=scratch,
@@ -247,6 +277,7 @@ def _resolve_paths(args: argparse.Namespace) -> GuiModelPaths:
         encoder_sha256=None if args.skip_encoder_hash else DEFAULT_ENCODER_SHA256,
         prepared_dir=args.prepared_dir,
         device=args.device,
+        caption_alt_checkpoint=caption_alt,
     )
 
 

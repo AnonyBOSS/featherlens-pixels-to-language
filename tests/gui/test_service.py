@@ -270,3 +270,45 @@ def test_app_pipeline_empty_image_and_default_length_penalty(artifacts):
     )
     assert _default_length_penalty(FeatherLensService(wide_paths)) == 0.0
 
+
+def test_caption_switcher_and_resolve_alt_autodiscovery(artifacts, tmp_path, monkeypatch):
+    from src.gui.app import _default_length_penalty_for_choice, _resolve_paths, build_app, parse_args
+
+    vocabulary = CaptionVocabulary(SPECIAL_TOKENS + ("a", "small", "bird", "with", "red", "wings"), min_freq=1)
+    transformer = build_caption_decoder(
+        "transformer",
+        {"vocab_size": len(vocabulary), "d_model": 32, "nhead": 4, "num_layers": 1, "dim_feedforward": 64, "max_len": 12},
+    )
+    alt_ckpt = tmp_path / "caption_transformer_wide.pt"
+    save_caption_checkpoint(
+        alt_ckpt,
+        decoder_name="transformer",
+        decoder=transformer,
+        vocabulary=vocabulary,
+        training_config=CaptionTrainingConfig(),
+        history=[{"epoch": 1}],
+        run_config={"image_size": 64, "beam_size": 2, "max_len": 12, "length_penalty": 0.7, "no_repeat_ngram": 3},
+    )
+
+    service = FeatherLensService(artifacts["paths"], caption_alt_checkpoint=alt_ckpt)
+    assert service.caption_choices() == ["Wide LSTM", "Wide Transformer"]
+    statuses = service.status()
+    assert statuses["Captioning decoder"] == "ready"
+    assert statuses["Captioning decoder (Wide Transformer)"] == "ready"
+    assert _default_length_penalty_for_choice("Wide LSTM") == 0.7
+    assert _default_length_penalty_for_choice("Wide Transformer") == 0.0
+
+    res_lstm = service.caption(artifacts["color"], beam_size=1, model="Wide LSTM")
+    res_tr = service.caption(artifacts["color"], beam_size=1, length_penalty=0.0, model="Wide Transformer")
+    assert res_lstm["decoder"] == "lstm"
+    assert res_tr["decoder"] == "transformer"
+    assert res_tr["decoding"]["length_penalty"] == 0.0
+    assert build_app(service) is not None
+
+    monkeypatch.chdir(tmp_path)
+    auto_alt = tmp_path / "outputs" / "caption_transformer_wide" / "best.pt"
+    auto_alt.parent.mkdir(parents=True)
+    auto_alt.write_bytes(b"tw")
+    resolved = _resolve_paths(parse_args([]))
+    assert resolved.caption_alt_checkpoint == Path("outputs/caption_transformer_wide/best.pt")
+
