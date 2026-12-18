@@ -97,6 +97,14 @@ def _caption_outputs(
         return _friendly(error)
 
 
+def _default_length_penalty(service: FeatherLensService) -> float:
+    """Use 0.0 by default for wide sweep checkpoints and 0.7 for delivered ones."""
+    checkpoint = service.paths.caption_checkpoint
+    if checkpoint is not None and "wide" in str(checkpoint).lower():
+        return 0.0
+    return 0.7
+
+
 def _pipeline_outputs(
     service: FeatherLensService,
     image_path: str | None,
@@ -104,6 +112,8 @@ def _pipeline_outputs(
     beam_size: float,
     length_penalty: float | None = None,
 ):
+    if not image_path:
+        return None, None, None, None, "", "Upload a bird photo first."
     labels, overlay, cam_note = _classification_outputs(service, image_path, model, "tiny")
     gray, colorized, _, color_note = _colorization_outputs(service, image_path)
     caption = _caption_outputs(service, image_path, beam_size, length_penalty=length_penalty)
@@ -115,6 +125,7 @@ def build_app(service: FeatherLensService):
     import gradio as gr
 
     choices = service.classifier_choices()
+    default_lp = _default_length_penalty(service)
     with gr.Blocks(title=_TITLE, analytics_enabled=False) as app:
         gr.Markdown(f"# {_TITLE}\n{_INTRO}")
         with gr.Accordion("Loaded models", open=False):
@@ -126,6 +137,13 @@ def build_app(service: FeatherLensService):
                     image = gr.Image(type="filepath", label="Bird photo")
                     model = gr.Dropdown(choices, value=choices[0], label="Classifier")
                     beam = gr.Slider(1, 5, value=3, step=1, label="Caption beam size")
+                    lp = gr.Slider(
+                        0.0,
+                        1.5,
+                        value=default_lp,
+                        step=0.1,
+                        label="Length penalty (0.0 = wide sweep, 0.7 = delivered)",
+                    )
                     run = gr.Button("Run all three tasks", variant="primary")
                 with gr.Column():
                     labels = gr.Label(num_top_classes=5, label="Species (top 5)")
@@ -135,7 +153,7 @@ def build_app(service: FeatherLensService):
                 gray = gr.Image(label="Grayscale input")
                 colorized = gr.Image(label="Colorized")
             notes = gr.Markdown()
-            run.click(lambda *a: _pipeline_outputs(service, *a), [image, model, beam],
+            run.click(lambda *a: _pipeline_outputs(service, *a), [image, model, beam, lp],
                       [labels, cam, gray, colorized, caption, notes], api_name="pipeline")
 
         with gr.Tab("Classification + Grad-CAM"):
@@ -173,12 +191,12 @@ def build_app(service: FeatherLensService):
                     t_lp = gr.Slider(
                         0.0,
                         1.5,
-                        value=0.7,
+                        value=default_lp,
                         step=0.1,
-                        label="Length penalty (0.0 = raw log-prob, 0.7 = delivered)",
+                        label="Length penalty (0.0 = wide sweep, 0.7 = delivered)",
                     )
                     t_run = gr.Button("Generate caption", variant="primary")
-                t_caption = gr.Markdown()
+                t_caption = gr.Markdown(label="Caption")
             t_run.click(
                 lambda *a: _caption_outputs(service, *a),
                 [t_image, t_beam, t_lp],

@@ -317,7 +317,7 @@ python -m src.evaluation.caption_benchmark --prepared-dir preparation --partitio
 python -m src.cli predict --task caption --checkpoint outputs/cap_lstm_tuned/best.pt --image path/to/bird.jpg --beam-size 3 --device cpu
 ```
 
-Note on older LSTM checkpoints (`run_config: None` prior to PR #26): `python -m src.cli evaluate` / `predict` reconstructs the exact tuned architecture from `payload["decoder"]["config"]` stored in `best.pt` while loading shared `data` and `decoding` defaults from `configs/caption_lstm.yaml`.
+Note on older LSTM checkpoints (saved with `run_config: None`): `python -m src.cli evaluate` / `predict` reconstructs the exact tuned architecture from `payload["decoder"]["config"]` stored in `best.pt` while loading shared `data` and `decoding` defaults from `configs/caption_lstm.yaml`.
 
 | Artifact | Purpose | Verified SHA-256 |
 | --- | --- | --- |

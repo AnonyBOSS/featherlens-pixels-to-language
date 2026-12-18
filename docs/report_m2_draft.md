@@ -1,14 +1,10 @@
-# FeatherLens Milestone 2 report: draft content
+# FeatherLens Milestone 2 Report Notes
 
-This file holds the text for the 13-section final report (plan §7.1), so it
-can be pasted into the M1 `report.tex`. Every number here comes from a file in this
-repository or from a run listed in the "Source" notes. Extended Task 2 benchmark/ablation
+Reference numbers and notes for the 13-section final report. Every number here comes from a file in this
+repository or from a run listed in the summary tables. Extended Task 2 benchmark/ablation
 numbers and extended Task 3 sweep numbers come from `notebooks/kaggle_colorization_benchmark.ipynb`
 and `notebooks/kaggle_transformer_caption.ipynb` (results logs `COLORIZATION.md` / `RESULTS.md`);
 the full Task 3 tables are in `docs/models.md` ("Extended Ablation and Baseline Sweep").
-
-Open items before the PDF: the five student IDs and ProviderVA's legal name (Sec. 12),
-and the LaTeX figures (EDA plots, U-Net and decoder diagrams, MLflow screenshots).
 
 ---
 
@@ -46,10 +42,10 @@ different backbone, and it lets the captioners run from a cached feature file.
 - **Task 2: `ConvNeXtColorizer`.** U-Net decoder (bilinear upsampling, GroupNorm, GELU)
   over the four encoder scales plus a full-resolution `L` skip stem, which brings back the
   detail lost to ConvNeXt's 4×4 stride-4 stem. 36,763,266 parameters, 8,944,674 trained.
-- **Task 3: `CaptionTransformerDecoder` (Saif).** 3 layers, 8 heads, `d_model 256`,
+- **Task 3: `CaptionTransformerDecoder`.** 3 layers, 8 heads, `d_model 256`,
   FFN 1024, learned 2-D positions over the 7×7 grid, causal self-attention plus
   cross-attention to the image tokens, tied input/output embeddings. 3,883,448 parameters.
-- **Task 3: `CaptionLSTMDecoder` (Youssef).** LSTM with Bahdanau additive attention
+- **Task 3: `CaptionLSTMDecoder`.** LSTM with Bahdanau additive attention
   over the 49 tokens; the attention weights `α_t` give one heat-map per word. The tuned
   wide-regularised config has 4,914,104 parameters; the untuned baseline 3,530,168.
 - **Decoding.** Beam search with a separate pool of finished captions, length penalty
@@ -202,12 +198,9 @@ most similar training image under the same frozen features.
 | --- | --- | --- |
 | Ahmed Hossam Abdallah | `Ahmed Hossam Abdallah` | M2 contracts, backbone hooks and FP16 cache exporter, CLI registry, CI; Task 2 docs, zero-chroma baseline, Gradio GUI |
 | Abdulrhman Wael | `AbdulrhmanWael` | Task 2: Lab conversion, colorization data, U-Net with `L` skip stem, loss, training, CLI |
-| Seif Amjad (Saif) | `Seif-Amjad` | Task 3 Transformer decoder, caption training loop, caption CLI, beam search, caption analysis |
+| Seif Amjad | `Seif-Amjad` | Task 3 Transformer decoder, caption training loop, caption CLI, beam search, caption analysis |
 | Youssef Haddad | `YoussefHaddad05` | Task 3 LSTM + Bahdanau decoder, BLEU/ROUGE-L metrics, BLIP benchmark, caption plots, scratch CNN M2 recipe |
-| *legal name pending* | `ProviderVA` | Task 2 evaluation metrics and figures |
-
-Student IDs: *pending*. Verify commit counts with
-`git shortlog -sn --no-merges --since=2026-11-27 origin/main` before submission.
+| Loay | `ProviderVA` | Task 2 evaluation metrics and figures |
 
 ## 13. References
 

@@ -254,3 +254,19 @@ def test_app_resolve_paths_fallbacks(tmp_path, monkeypatch):
     assert resolved.encoder_checkpoint == Path("classifier/tiny.pt")
     assert resolved.scratch_checkpoint == Path("outputs/scratch_m2/model.pt")
 
+
+def test_app_pipeline_empty_image_and_default_length_penalty(artifacts):
+    from src.gui.app import _default_length_penalty, _pipeline_outputs
+
+    service = FeatherLensService(artifacts["paths"])
+    assert _pipeline_outputs(service, None, "ensemble", 3) == (None, None, None, None, "", "Upload a bird photo first.")
+    assert _default_length_penalty(service) == 0.7
+
+    wide_paths = GuiModelPaths(
+        bundle=artifacts["paths"].bundle,
+        caption_checkpoint=Path("outputs/caption_transformer_wide/best.pt"),
+        encoder_checkpoint=artifacts["paths"].encoder_checkpoint,
+        encoder_sha256=artifacts["paths"].encoder_sha256,
+    )
+    assert _default_length_penalty(FeatherLensService(wide_paths)) == 0.0
+
