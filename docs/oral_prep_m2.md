@@ -92,9 +92,17 @@ and part of the contribution history; only its owner should delete it. Say this 
     LCS F-score.
 12. **Why BLIP scores low.** Zero-shot BLIP writes short, generic captions in a
     different style; CUB captions are long and anatomical. It is a reference, not a rival.
-13. **"Your captions all look the same."** Yes: 2.74% unique at `k = 3` on test. Show
-    the constant-caption and nearest-neighbour baselines and the `k = 1` numbers
-    (25.13% unique) from `caption_analysis`; explain that beam search favours the most
-    common phrasing and CUB captions are formulaic.
-14. **"Is the Transformer/LSTM gap real?"** Show the seed spread and the paired
-    bootstrap interval from the Kaggle run; the gap is inside the noise.
+13. **"Your captions all look the same."** Yes: 2.74% unique at `k = 3` on test for the
+    delivered Transformer (3.00% for the wide one). One fixed sentence for every image
+    already gets 0.6056 BLEU-4 and 0.7134 ROUGE-L on test, more than greedy decoding
+    (0.5951). Beam search beats it by about 0.08 BLEU-4, so the decoders do use the
+    image, but BLEU rewards the common CUB template, which is why beam search collapses
+    onto it. The nearest-neighbour caption (0.4413) is far below both.
+14. **"Is the Transformer/LSTM gap real?"** Over seeds 42, 43 and 44 test BLEU-4 is
+    0.6784 ± 0.0056 (wide Transformer) vs 0.6728 ± 0.0053 (LSTM). The paired bootstrap
+    on the seed-42 pair gives +0.0059 (95% CI +0.0017 to +0.0101): real for those two
+    checkpoints, but one seed standard deviation, and the LSTM is ahead on val. Tied.
+15. **"Why lp = 0.0?"** It was picked on val; at `k = 3` the length penalty moves val
+    BLEU-4 by at most 0.005, while `k = 1` vs `k = 3` is about 0.09.
+16. **"Do the models invent colours?"** Rarely: about 2% of colour words are used by none
+    of the 10 references. They miss about half of the colours 3+ references agree on.
