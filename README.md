@@ -1,5 +1,8 @@
 # FeatherLens
 
+[![Live Demo](https://img.shields.io/badge/🤗%20Live%20Demo-Hugging%20Face%20Spaces-blue)](https://huggingface.co/spaces/AnonyBOSS1/featherlens)
+[![Model Weights](https://img.shields.io/badge/🤗%20Weights-Hugging%20Face%20Hub-yellow)](https://huggingface.co/AnonyBOSS1/featherlens-weights)
+
 PyTorch project on **CUB-200-2011** exploring fine-grained bird classification first, with the learned CNN representations meant to support downstream colorization and image captioning.
 
 ## Classification Results
@@ -133,6 +136,8 @@ Model files are too large for Git and live in the team Drive folder linked in th
 `SHA256SUMS.txt` in the same folder lists digests for all Drive archives, feature caches, and `tiny.pt` (+ `tiny.pt.sha256`) (`Team18_ConvNeXt_Tiny_Base_Ensemble.zip` also carries its own internal `SHA256SUMS.json`, and each caption zip includes `best.pt.sha256`). Check with `sha256sum -c` (or `Get-FileHash` on Windows) before use.
 
 ## Graphical Interface
+
+Try the hosted demo on Hugging Face Spaces: **[AnonyBOSS1/featherlens](https://huggingface.co/spaces/AnonyBOSS1/featherlens)** (weights hosted at **[AnonyBOSS1/featherlens-weights](https://huggingface.co/AnonyBOSS1/featherlens-weights)**).
 
 A Gradio app runs every task on one uploaded photo: species classification with a Grad-CAM overlay (ensemble or scratch CNN), colorization of the grayscale version next to the original, and image captioning. Both the **Full pipeline** and **Captioning** tabs provide an in-app **Caption model** switcher (`Wide LSTM` / `Wide Transformer`). The `Length penalty` slider starts at the chosen checkpoint's saved value, which is also the CLI default, so the GUI and `python -m src.cli predict --task caption` give the same caption for the same checkpoint. Set the slider (or pass `--length-penalty` to the CLI) to `0.0` for the val-picked setting. All inference calls the shared CLI pipeline.
 
